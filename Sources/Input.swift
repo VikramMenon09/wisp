@@ -45,10 +45,14 @@ extension Tab {
     }
   }
   /// Moves the pointer, lets the page react, then measures and hit-tests again before pressing.
-  private func click(_ r: Ref, _ op: String, _ at: Point, double: Bool = false) async throws {
+  /// `ready` runs once that check has passed, immediately before the press.
+  func click(_ r: Ref, _ op: String, _ at: Point, double: Bool = false, ready: () -> Void = {}) async throws {
     move(at)
     try await rendered()
-    tap(try await target(r, op, scroll: false).point, double: double)
+    let t = try await target(r, op, scroll: false)
+    guard t.info["x"] != nil else { throw failure("invisible", r, nil) }  // a file input that has just been hidden
+    ready()
+    tap(t.point, double: double)
   }
   /// What a click at this viewport point would reach, followed down through the frames.
   private func isSelect(at point: Point) async throws -> Bool {
@@ -82,8 +86,6 @@ extension Tab {
     cg.location = CGPoint(x: p.x, y: screen.frame.height - p.y)
     if let e = NSEvent(cgEvent: cg) { web.scrollWheel(with: e) }
   }
-
-  func clickForDownload(_ at: Point) { move(at); tap(at, double: false) }
 
   // MARK: refs
 
@@ -283,10 +285,15 @@ extension Tab {
       let r = try ref(refText)
       let urls = try names.map(resolveUpload)
       let t = try await target(r, "upload")
-      pendingUpload = urls
+      let ready = { self.pendingUpload = (urls, r.doc.token) }
       uploadOutcome = nil
       defer { pendingUpload = nil }
-      if t.info["hiddenFile"] as? Bool == true { try await helper(r, "click") } else { move(t.point); tap(t.point, double: false) }
+      if t.info["hiddenFile"] as? Bool == true {
+        ready()
+        try await helper(r, "click")
+      } else {
+        try await click(r, "upload", t.point, ready: ready)
+      }
       for _ in 0..<100 where uploadOutcome == nil { try await pause(0.02) }
       guard let outcome = uploadOutcome else { throw WispError("no file chooser opened") }
       if !outcome.isEmpty { throw WispError(outcome) }

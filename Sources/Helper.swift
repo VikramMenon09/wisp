@@ -420,9 +420,11 @@ let clipboardJS = #"""
   if (window.Clipboard) { delete Clipboard.prototype.read; delete Clipboard.prototype.readText; }
   const exec = Document.prototype.execCommand, apply = Reflect.apply, text = String;
   const lower = Function.prototype.call.bind(String.prototype.toLowerCase);
-  Object.defineProperty(Document.prototype, 'execCommand', {value: function execCommand(command, ...rest) {
+  const starts = Function.prototype.call.bind(String.prototype.startsWith);
+  // No spread or rest here: they would run the page's own Array iterator.
+  Object.defineProperty(Document.prototype, 'execCommand', {value: function execCommand(command, ui, value) {
     const name = text(command);  // converted once, so an object cannot answer differently the second time
-    return lower(name) === 'paste' ? false : apply(exec, this, [name, ...rest]);
+    return starts(lower(name), 'paste') ? false : apply(exec, this, [name, ui, value]);
   }});
 })();
 """#

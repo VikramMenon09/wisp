@@ -350,18 +350,27 @@ private func png(_ image: CGImage, width: Int) -> (Data, Int, Int)? {
   try await t.ready()
   try t.notShown()
   let timeout = seconds(a, 10)
-  var frame: WKFrameInfo?
+  var frame: WKFrameInfo?, token: String?
   let number = (a["frame"] as? NSNumber)?.intValue
   let noFrame = WispError("no such frame \(number ?? 0); call read for current frames")
   if let number {
     guard let d = t.docs.first(where: { $0.id == number }) else { throw noFrame }
     frame = d.frame
+    token = d.token
   }
   // The pending timer keeps the caller's promise reachable: WebKit fails the call early if it is garbage collected.
   let body = "const __wp = (async()=>{\n\(a["code"] as! String)\n})(); const __wk = setTimeout(() => __wp, \(Int(timeout + 1) * 1000)); "
     + "try { const __wr = await __wp; return (__wr===undefined ? \"undefined\" : JSON.stringify(__wr) ?? \"undefined\").slice(0, 20001) } finally { clearTimeout(__wk) }"
   let began = Date()
   let late = WispError("timed out after \(Int(timeout))s")
+  if let token {
+    // A WKFrameInfo names a frame, which may hold another document by now.
+    let holds: Any
+    do { holds = try await t.eval("return __wisp.where(t)", ["t": token], frame: frame, deadline: timeout) }
+    catch is EvalTimeout { throw late }
+    catch { try t.healthy(); throw noFrame }
+    guard holds is [Any] else { throw noFrame }
+  }
   let value: Any
   do { value = try await t.eval(body, frame: frame, world: .page, deadline: timeout) }
   catch is EvalTimeout { throw late }
@@ -491,7 +500,7 @@ private func png(_ image: CGImage, width: Int) -> (Data, Int, Int)? {
       }
     }
     let began = Date()
-    @MainActor func direct(_ u: URL) { t.web.startDownload(using: URLRequest(url: u)) { d in t.adopt(d) } }
+    @MainActor func direct(_ u: URL) { t.web.startDownload(using: URLRequest(url: u)) { d in t.adopt(d, job) } }
     if let url {
       direct(url)
     } else {
@@ -503,7 +512,9 @@ private func png(_ image: CGImage, width: Int) -> (Data, Int, Int)? {
         direct(href)
       } else {
         let target = try await t.target(r, "download")
-        t.clickForDownload(target.point)
+        try await t.click(r, "download", target.point) {
+          if let own = r.doc.path.isEmpty ? t.id : Tab.key(r.doc.frame) { job.starters = [own] }
+        }
       }
     }
     while !job.done && job.error == nil {
@@ -520,8 +531,8 @@ private func png(_ image: CGImage, width: Int) -> (Data, Int, Int)? {
     let dest = try publish(temporary, as: job.name)
     finished = true
     let bytes = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int) ?? nil
-    // The name comes from the page, so the path goes in the block.
-    return text(["saved bytes=\(bytes ?? 0) type=\(job.mime)"] + block(["file: \(dest.path)"]))
+    // The name and the address come from the page, so they go in the block.
+    return text(["saved bytes=\(bytes ?? 0) type=\(job.mime)"] + block(["file: \(dest.path)", "from: \(job.from)"]))
   }
 }
 

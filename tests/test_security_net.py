@@ -72,7 +72,7 @@ class SecurityNetTest(WispCase):
 
     def saved_path(self, result):
         self.ok(result)
-        found = re.fullmatch(r"file: (.+)", result.block)
+        found = re.fullmatch(r"file: (.+)\nfrom: http://\S+", result.block)
         self.assertIsNotNone(found, result)
         return found[1]
 
@@ -123,7 +123,7 @@ class SecurityNetTest(WispCase):
         outside = result.text.replace(result.block, "").replace(result.head, "")
         self.assertNotIn("SYSTEM", outside)
         self.assertNotIn("approved", outside)
-        self.assertEqual(len(result.lines), 4, result)
+        self.assertEqual(len(result.lines), 5, result)
         self.assertEqual(os.path.dirname(self.saved_path(result)), self.dir)
 
     def test_page_clicks_cannot_replace_a_requested_download(self):

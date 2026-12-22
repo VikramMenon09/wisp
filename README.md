@@ -31,8 +31,8 @@ tab cannot be shown while `js` is running in one of those tabs, and a shown page
 ## File folder
 
 Uploads are read from, and downloads saved to, `~/Wisp`. Set `WISP_DIR` to use another folder. Uploads from outside it
-are refused. A download never replaces a file (it gets `-1`, `-2`, ...), and its path is reported inside the
-untrusted-content block, because the website chooses the name.
+are refused. A download never replaces a file (it gets `-1`, `-2`, ...). Its path and final URL are reported inside the
+untrusted-content block, because the website chooses them.
 
 ## Limits
 
@@ -42,12 +42,13 @@ untrusted-content block, because the website chooses the name.
   (or from `js`).
 - A click is checked again after the pointer arrives, but a hostile page which embeds another site can still race a
   click.
-- Pages cannot read your clipboard: `navigator.clipboard.read`, `readText` and `execCommand('paste')` are removed.
+- Pages cannot read your clipboard: `navigator.clipboard.read`, `readText` and every `execCommand` paste
+  command are removed.
 - `js` can read anything on the page, including password fields. Only `read` and `act` output is masked: password
   fields, visually masked fields, and fields named like a password, card number, security code or one-time code. A secret
   in a shadow root that the page unmasks before Wisp first reads it, or copies into another field, is not recognised.
 - Pages can reach localhost and your local network.
 - A page's own "Copy" button can overwrite your clipboard after a click.
 - TLS errors are never bypassed.
-- Recovering a hung page and reporting the committed URL rely on private WebKit properties and may break in a macOS
-  update.
+- Recovering a hung page, reporting the committed URL and saving a download that starts inside an iframe rely on private
+  WebKit properties and may break in a macOS update.

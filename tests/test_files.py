@@ -79,12 +79,12 @@ class FilesTest(WispCase):
     def download(self, tab, **args):
         return self.wisp.call("download", tab=tab, **args)
 
-    def assertSaved(self, result, name, data, kind):
+    def assertSaved(self, result, name, data, kind, url):
         self.ok(result)
         path = os.path.join(self.dir, name)
         self.assertEqual(result.head, f"saved bytes={len(data)} type={kind}", result)
-        self.assertEqual(result.block_lines, [f"file: {path}"], result)
-        self.assertEqual(len(result.lines), 4, result)
+        self.assertEqual(result.block_lines, [f"file: {path}", f"from: {url}"], result)
+        self.assertEqual(len(result.lines), 5, result)
         self.assertEqual(self.contents(path), data)
 
     def test_download_url_and_ref(self):
@@ -92,10 +92,10 @@ class FilesTest(WispCase):
         self.ok(self.wisp.call("open", tab=tab, url=self.url("/dl")))
         before = len(self.fx.requests("/file.txt"))
         url = self.url("/file.txt")
-        self.assertSaved(self.download(tab, url=url), "file.txt", FILE_BYTES, "text/plain")
-        self.assertSaved(self.download(tab, url=url), "file-1.txt", FILE_BYTES, "text/plain")
+        self.assertSaved(self.download(tab, url=url), "file.txt", FILE_BYTES, "text/plain", url)
+        self.assertSaved(self.download(tab, url=url), "file-1.txt", FILE_BYTES, "text/plain", url)
         ref = self.ref(tab, "link", "Get file")
-        self.assertSaved(self.download(tab, ref=ref), "file-2.txt", FILE_BYTES, "text/plain")
+        self.assertSaved(self.download(tab, ref=ref), "file-2.txt", FILE_BYTES, "text/plain", url)
         cookies = self.fx.requests("/file.txt")[before:]
         self.assertEqual(len(cookies), 3)
         for cookie in cookies:
@@ -105,7 +105,7 @@ class FilesTest(WispCase):
         tab = self.open("/")
         result = self.ok(self.download(tab, url=self.url("/zip")))
         self.assertEqual(result.head, f"saved bytes={len(ZIP_BYTES)} type=application/zip", result)
-        saved = re.fullmatch(r"file: (.+)", result.block)
+        saved = re.fullmatch(r"file: (.+)\nfrom: " + re.escape(self.url("/zip")), result.block)
         self.assertIsNotNone(saved, result)
         folder, name = os.path.split(saved[1])
         self.assertEqual(folder, self.dir)
@@ -120,7 +120,7 @@ class FilesTest(WispCase):
         os.symlink(target, link)
         tab = self.open("/")
         self.assertSaved(self.download(tab, url=self.url("/file.txt")), "file-1.txt", FILE_BYTES,
-                         "text/plain")
+                         "text/plain", self.url("/file.txt"))
         self.assertFalse(os.path.lexists(target), "the dangling symlink was followed")
         self.assertEqual(os.readlink(link), target)
 

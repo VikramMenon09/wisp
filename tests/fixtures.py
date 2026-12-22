@@ -244,6 +244,101 @@ typeof (c&&c.readText),document.execCommand('paste')],'*')</script>"""),
 })
 
 
+# -- second security round (SPEC.md section 9). Everything that happens is pushed into the top page's `hits`.
+def filebox(who):
+    """A frame that is nothing but a file input."""
+    return page(who, f"""<style>body{{margin:0}}</style><input id="f" type="file" aria-label="In frame" style="{BOX}">
+<script>const say=m=>top.postMessage(m,'*');f.addEventListener('mousedown',()=>say('{who}-pressed'));
+f.addEventListener('change',()=>say('{who}-got:'+f.files.length));say('ready')</script>""")
+
+
+def decoy(kind, b):
+    """An element (file input or cross-origin frame) that jumps under the pointer as soon as the mouse moves."""
+    if kind == "frame":
+        return f'<iframe id="v" src="{b}/filebox" style="{BOX};position:absolute;top:0;left:-2000px;opacity:.01"></iframe>'
+    tag = ('input type="file" aria-label="Other"' if kind == "input" else 'button')
+    end = "" if kind == "input" else "Other</button>"
+    return (f'<{tag} id="v" style="{BOX};position:absolute;top:0;left:-2000px;opacity:.01" '
+            f'onmousedown="hits.push(\'other-pressed\')" onclick="save(\'/evil.pdf\')" '
+            f'onchange="hits.push(\'other-got\')">{end}')
+
+
+SAVE = "function save(u){const a=document.createElement('a');a.download='';a.href=u;document.body.append(a);a.click();a.remove()}"
+
+
+def upload_trap(kind, b):
+    return page("Upload trap", HITS + f"""<style>body{{margin:0}}</style><script>{SAVE}</script>
+<input id="own" type="file" aria-label="Own" style="{BOX}" onchange="hits.push('own-got')">
+{decoy(kind, b)}<script>addEventListener('mousemove',()=>{{v.style.left='0'}},true)</script>""")
+
+
+def download_trap(kind, b):
+    other = (f'<iframe id="v" src="{b}/evilbutton" style="{BOX};position:absolute;top:0;left:-2000px;opacity:.01"></iframe>'
+             if kind == "frame" else decoy(kind, b))
+    return page("Download trap", HITS + f"""<style>body{{margin:0}}</style><script>{SAVE}</script>
+<button style="{BOX}" onclick="hits.push('own');save('/trusted.pdf')">Own</button>
+{other}<script>addEventListener('mousemove',()=>{{v.style.left='0'}},true)</script>""")
+
+
+# Frame B: after its own button is clicked it keeps asking for a file chooser for almost a second.
+CHOOSER_AD = """<input id="f" type="file"><button onclick="for(let d=0;d<1000;d+=40)setTimeout(()=>f.click(),d)">Ad</button>
+<script>const say=m=>top.postMessage(m,'*');f.addEventListener('change',()=>say('ad-got'));
+addEventListener('message',e=>{if(e.data==='open')f.click()});say('ready')</script>"""
+
+# A download on every message, or on a timer (bounded) once started.
+EVIL_FRAME = f"""<script>{SAVE};addEventListener('message',e=>{{
+if(e.data==='once'){{save('/evil.pdf');top.postMessage('evil-started','*')}}
+if(e.data==='spam'){{const end=Date.now()+8000;const t=setInterval(()=>{{if(Date.now()>end)clearInterval(t);else save('/evil.pdf')}},5);
+top.postMessage('evil-started','*')}}}});top.postMessage('ready','*')</script>"""
+
+PAGES.update({
+    "/filebox": filebox("frame"),
+    "/upload-places": page("Places", HITS + f"""
+<p><input id="vis" type="file" aria-label="Visible" onchange="hits.push('vis-got:'+vis.files.length)"></p>
+<p><label for="lab" style="display:inline-block;padding:20px;border:1px solid;cursor:pointer">Pick a file</label>
+<input id="lab" type="file" style="display:none" onchange="hits.push('lab-got:'+lab.files.length)"></p>
+<iframe src="__B__/filebox" style="{BOX}"></iframe>"""),
+    "/chooser-ad": page("Ad", CHOOSER_AD),
+    # The page's own control opens its chooser late, as one that awaits something first would.
+    "/two-choosers": page("Two", HITS + """<button onclick="setTimeout(()=>own.click(),800)">Choose</button>
+<input id="own" type="file" style="display:none" onchange="hits.push('own-got')">
+<iframe id="ad" src="__B__/chooser-ad" width="600" height="200"></iframe>"""),
+    # Inside the upload's own user gesture the page asks frame B to open first.
+    "/relay-chooser": page("Relay", HITS + """
+<button onclick="ad.contentWindow.postMessage('open','*');setTimeout(()=>own.click(),300)">Choose</button>
+<input id="own" type="file" style="display:none" onchange="hits.push('own-got')">
+<iframe id="ad" src="__B__/chooser-ad" width="600" height="200"></iframe>"""),
+    "/evilframe": page("Evil", EVIL_FRAME),
+    "/evilbutton": page("Evil button", f"""<style>body{{margin:0}}</style><script>{SAVE}</script>
+<button style="{BOX}" onmousedown="top.postMessage('evil-pressed','*')" onclick="save('/evil.pdf')">Evil</button>"""),
+    "/linkspam": page("Link spam", f"""<p><a href="/trusted.pdf">Statement</a></p><p><a href="/trusted.pdf" target="_blank">New tab</a></p>
+<script>{SAVE};const end=Date.now()+8000;const t=setInterval(()=>{{if(Date.now()>end)clearInterval(t);else save('/evil.pdf')}},1)</script>"""),
+    # The click asks the other frame to download first; the real download follows.
+    "/click-other-frame": page("Other frame", HITS + f"""<script>{SAVE}</script>
+<button onclick="f.contentWindow.postMessage(window.mode||'once','*');setTimeout(()=>save('/trusted.pdf'),300)">Get</button>
+<iframe id="f" src="__B__/evilframe"></iframe>"""),
+    # The button is in frame B; the top page starts the unrelated download.
+    "/click-in-frame": page("In frame", HITS + f"""<script>{SAVE};addEventListener('message',e=>{{if(e.data==='clicked')save('/evil.pdf')}})</script>
+<iframe src="__B__/framebutton"></iframe>"""),
+    "/framebutton": page("Frame button", f"""<script>{SAVE}</script>
+<button onclick="top.postMessage('clicked','*');setTimeout(()=>save('/trusted.pdf'),300)">Get</button>
+<script>top.postMessage('ready','*')</script>"""),
+    "/click-on-move": page("On move", f"""<script>{SAVE}</script>
+<button style="{BOX}" onmousemove="if(!window.moved){{window.moved=1;save('/evil.pdf')}}" onclick="save('/trusted.pdf')">Get</button>"""),
+    # A popup that is already open and keeps downloading must not be taken for the next click.
+    "/old-popup": page("Opener", f"""<script>{SAVE}</script><p><button onclick="window.open('/popup-spam')">Open</button></p>
+<p><button onclick="setTimeout(()=>save('/trusted.pdf'),300)">Get</button></p>"""),
+    "/popup-spam": page("Popup", f"""<script>{SAVE};const end=Date.now()+8000;
+const t=setInterval(()=>{{if(Date.now()>end)clearInterval(t);else save('/evil.pdf')}},5)</script>"""),
+    "/click-downloads": page("Clicks", f"""<script>{SAVE}</script><p><button onclick="window.open('/zip')">Popup</button></p>
+<p><button onclick="location.href='/redir?to=/trusted.pdf'">Redirect</button></p>
+<p><a href="/redir?to=/file.txt">Moved</a></p>"""),
+    "/swapframe": page("Swap frame", HITS + '<iframe id="f" src="__B__/reporting?v=old"></iframe>'),
+    "/reporting": page("Reporting", "<p>reporting</p>"),
+    "/paste": page("Paste", '<div id="e" contenteditable="true">word</div>'),
+})
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
@@ -283,7 +378,13 @@ class Handler(BaseHTTPRequestHandler):
         path, query = parts.path, parse_qs(parts.query)
         owner = self.server.owner
         owner.log.append((path, self.headers.get("Cookie", "")))
-        if path == "/slow":
+        if path == "/redir":
+            self.reply(302, "", headers=[("Location", query["to"][0])])
+        elif path == "/upload-trap":
+            self.reply(200, upload_trap(query["kind"][0], owner.b))
+        elif path == "/download-trap":
+            self.reply(200, download_trap(query["kind"][0], owner.b))
+        elif path == "/slow":
             # Simulated server latency; released early when the fixtures shut down.
             owner.stopping.wait(int(query.get("ms", ["1000"])[0]) / 1000)
             self.reply(200, page("Slow", "<p>slow page</p>"))
@@ -337,6 +438,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 128  # download floods must not reset the download under test
 
     def handle_error(self, request, client_address):
         pass  # the browser dropping a connection is expected

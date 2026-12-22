@@ -65,7 +65,11 @@ final class HiddenWindow: NSWindow {
 struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrameInfo? }
 
 @MainActor final class DownloadJob {
-  var download: WKDownload?, dest: URL?, name = "", mime = "", error: String?, done = false  // dest is our temporary file
+  var download: WKDownload?, dest: URL?, name = "", mime = "", from = "", error: String?, done = false  // dest is our temporary file
+  // For a click only, as Tab.key names. Both stay empty until the press, and always for a URL that Wisp fetches itself.
+  var starters = Set<String>()  // frames that may start the download
+  var targets = Set<String>()  // frames whose latest navigation a starter began
+  var accepted: NSObject?  // the one navigation action or response that was let through
 }
 
 /// Receives the helper's and the console hook's messages for every tab.
@@ -118,7 +122,7 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
   var console = [String](), dropped = 0
   private var events = [String](), eventPage = [String]()
   var dialogAccept = false, promptText: String?
-  var pendingUpload: [URL]?, uploadOutcome: String?
+  var pendingUpload: (files: [URL], doc: String)?, uploadOutcome: String?  // doc is the token of the ref's document
   var job: DownloadJob?
 
   private var busy = false, queue = [CheckedContinuation<Void, Never>]()
@@ -412,14 +416,35 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
 
   private var armed: DownloadJob? { job ?? opener?.job }
 
+  /// Names a frame. A main frame goes by its tab, because WebKit renumbers it when it changes process.
+  /// Subframes need WebKit's private frame id; without one they get no name, so they cannot start a download.
+  static func key(_ frame: Any?) -> String? {
+    guard let f = frame as? WKFrameInfo else { return nil }
+    if f.isMainFrame { return f.webView.flatMap { byView[ObjectIdentifier($0)]?.id } }
+    return (hidden(f, "_handle").flatMap { hidden($0, "frameID") } as? NSNumber).map { "frame \($0)" }
+  }
+  private static func hidden(_ o: Any, _ name: String) -> Any? {
+    guard let o = o as? NSObject, o.responds(to: Selector((name))) else { return nil }
+    return o.value(forKey: name)
+  }
+
   func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
     let main = a.targetFrame?.isMainFrame ?? true
     let url = a.request.url
     let scheme = Tab.schemeName(url)
+    // sourceFrame can be nil although WebKit declares it nonnull.
+    let mine = Tab.key(a.value(forKey: "sourceFrame")).map { armed?.starters.contains($0) == true } ?? false
     if a.shouldPerformDownload {
-      if armed != nil && scheme != "blob" { return decisionHandler(.download) }
+      if let j = armed, mine, j.accepted == nil, scheme != "blob" {
+        j.accepted = a
+        return decisionHandler(.download)
+      }
       event("download blocked; use the download tool")
       return decisionHandler(.cancel)
+    }
+    if let j = armed, let to = Tab.key(a.targetFrame) {
+      // A frame that someone else navigates no longer speaks for the click.
+      if mine { j.targets.insert(to) } else { j.targets.remove(to); j.starters.remove(to) }
     }
     let s = url?.absoluteString ?? ""
     var ok = ["http", "https", "blob", "javascript"].contains(scheme) || s == "about:blank" || s.hasPrefix("about:blank#") || s.hasPrefix("about:blank?")
@@ -436,9 +461,17 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     let http = r.response as? HTTPURLResponse
     let attachment = http?.value(forHTTPHeaderField: "Content-Disposition")?.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("attachment") ?? false
     if !r.canShowMIMEType || (r.isForMainFrame && attachment) {
-      if armed != nil && r.response.url?.scheme != "blob" { return decisionHandler(.download) }
+      if let j = armed, j.accepted == nil, r.response.url?.scheme != "blob",
+         let to = r.isForMainFrame ? id : Tab.key(Tab.hidden(r, "_frame")), j.targets.contains(to) {
+        // An older navigation of the same frame can still answer, so check who began this one where WebKit says.
+        let from = Tab.hidden(r, "_navigationInitiatingFrame")
+        if from == nil || Tab.key(from).map(j.starters.contains) == true {
+          j.accepted = r
+          return decisionHandler(.download)
+        }
+      }
+      if r.isForMainFrame || armed != nil { event("download blocked; use the download tool") }
       if r.isForMainFrame {
-        event("download blocked; use the download tool")
         refusal = "this URL is a download; use the download tool"
       }
       return decisionHandler(.cancel)
@@ -491,13 +524,14 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     phase = .failed
   }
 
-  func webView(_ w: WKWebView, navigationAction: WKNavigationAction, didBecome d: WKDownload) { adopt(d) }
-  func webView(_ w: WKWebView, navigationResponse: WKNavigationResponse, didBecome d: WKDownload) { adopt(d) }
+  func webView(_ w: WKWebView, navigationAction: WKNavigationAction, didBecome d: WKDownload) { adopt(d, accepted: navigationAction) }
+  func webView(_ w: WKWebView, navigationResponse: WKNavigationResponse, didBecome d: WKDownload) { adopt(d, accepted: navigationResponse) }
 
   // MARK: downloads
 
-  func adopt(_ d: WKDownload) {
-    guard let j = armed, j.download == nil else { d.cancel { _ in }; return }
+  private func adopt(_ d: WKDownload, accepted: NSObject) { adopt(d, armed?.accepted === accepted ? armed : nil) }
+  func adopt(_ d: WKDownload, _ j: DownloadJob?) {
+    guard let j, j === armed, j.download == nil else { d.cancel { _ in }; return }
     j.download = d
     d.delegate = self
   }
@@ -512,6 +546,7 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     }
     j.mime = mimeName(response.mimeType ?? "application/octet-stream")
     j.name = sanitize(suggestedFilename)
+    j.from = printable(response.url?.absoluteString ?? "")
     do {
       j.dest = try temporaryPath()
       completionHandler(j.dest)
@@ -537,6 +572,7 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     t.popupOf = id
     t.opener = self
     t.shared = shared
+    if let j = job, let from = Tab.key(a.value(forKey: "sourceFrame")), j.starters.contains(from) { j.starters.insert(t.id) }
     event("popup: \(t.id)")
     return t.web
   }
@@ -560,17 +596,26 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
   }
   func webView(_ w: WKWebView, runOpenPanelWith p: WKOpenPanelParameters, initiatedByFrame f: WKFrameInfo,
                completionHandler: @escaping @MainActor ([URL]?) -> Void) {
-    guard let files = pendingUpload else {
-      event("file chooser dismissed; use an upload step")
+    let other = "file chooser dismissed; another frame opened it"
+    guard let doc = pendingUpload?.doc else {
+      event(Tab.all.values.contains { $0.pendingUpload != nil } ? other : "file chooser dismissed; use an upload step")
       return completionHandler(nil)
     }
-    pendingUpload = nil
-    if files.count > 1 && !p.allowsMultipleSelection {
-      uploadOutcome = "this input accepts one file"
-      return completionHandler(nil)
+    Task {
+      // The asking frame must hold the ref's own document. The token is exact, so origins need no comparing.
+      let holds = try? await raw("return __wisp.where(t)", ["t": doc], f, Tab.world, 1) as? [Int]
+      guard holds != nil, let files = pendingUpload?.files, pendingUpload?.doc == doc else {
+        event(other)
+        return completionHandler(nil)
+      }
+      pendingUpload = nil
+      if files.count > 1 && !p.allowsMultipleSelection {
+        uploadOutcome = "this input accepts one file"
+        return completionHandler(nil)
+      }
+      uploadOutcome = ""
+      completionHandler(files)
     }
-    uploadOutcome = ""
-    completionHandler(files)
   }
   func webView(_ w: WKWebView, requestMediaCapturePermissionFor o: WKSecurityOrigin, initiatedByFrame f: WKFrameInfo, type: WKMediaCaptureType,
                decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void) { decisionHandler(.deny) }

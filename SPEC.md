@@ -677,3 +677,14 @@ Skipped: configuration options and extra abstractions. The main risk to know is 
     ```
     Download to a unique hidden temporary name in the folder, then rename with `renamex_np(..., RENAME_EXCL)`, trying `-1`, `-2` and so on. Clean up only your own temporary file. The quarantine mark must survive.
 13. **Clobbered forms.** `<input name=getAttribute>` and similar must not break the helper; call DOM methods and getters from their prototypes. If a frame still cannot be read, print `--- frame N could not be read ---`; for the main document return `error: this page could not be read; use screenshot or js`.
+
+---
+
+# 9. Second security round (overrides everything above where they differ)
+
+1. **Upload click.** An upload on a visible target uses the same path as `click`: move, one rendering update, measure and hit-test again (including the parent frames), press. If the second check fails, return its error and do not press. The files become available to the page only after that check passes, immediately before the press. A hidden file input keeps its helper click.
+2. **Download click.** A download by ref that has to click uses that same path, with the same errors. No download may be accepted before the second check passes.
+3. **Upload goes to one frame.** The pending files are bound to the document of the step's ref. A file chooser opened by any other frame, or by any other tab, gets nothing and queues the event `file chooser dismissed; another frame opened it`. It does not use up the pending files, so the right chooser can still receive them. If WebKit gives no exact frame identity, compare main-frame status and security origin (scheme, host, port), and say so in a comment.
+4. **Download provenance.** For a `url` download, and a `ref` whose link is fetched directly, only the download that Wisp itself started may be saved. Downloads the page starts meanwhile are cancelled with the existing event `download blocked; use the download tool`, and never fail or replace the requested one. For a click download, accept only one started by the ref's own frame, or by a popup which that frame opened after the click. The success block gains a second line, `from: <final URL>`, after `file:`; credentials removed, cut at 500 characters.
+5. **js in a frame.** Immediately before evaluating in `frame: n`, confirm that the frame still holds the document that number was given to, using its token. If not, fail with the existing `no such frame n; call read for current frames` and run nothing. The main frame needs no check.
+6. **Paste variants.** The page-world `execCommand` returns false for every command whose lowercased name starts with `paste`. It uses only functions captured before page code runs, and a page that alters `String.prototype` or `Array.prototype` cannot get around it. Other commands still work.
