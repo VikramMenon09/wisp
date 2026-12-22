@@ -1,0 +1,6 @@
+show: shown t1
+refused while shown: {'read': True, 'screenshot': True, 'js': True, 'console': True, 'wait': True, 'act': True, 'open': False, 'download': True, 'close': True}
+closed by timeout after 240s
+answers: {"nameTyped":true,"passwordTyped":true,"menu":"Red","pasted":false,"titleOk":"yes","size":"1280x800"}
+password in read: CHECK THIS (empty or not masked)
+usable afterwards: True
