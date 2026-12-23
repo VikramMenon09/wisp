@@ -719,3 +719,19 @@ Clarifications:
 - Item 4: a step without a ref acts on the main document that is current when that step starts. A page that a step's own navigation brings in gets nothing during that step.
 - Item 7: a page with 150,000 characters of ordinary text is still read whole; a single text node of 20 million characters is truncated.
 - Item 9: this includes an iframe with `src` or `srcdoc` in the moment right after it is appended, before its page has loaded.
+
+---
+
+# 12. Fifth security round: one key press (overrides everything above where they differ)
+
+Applies to every key sent for a ref: `press` with a ref, and the delete key that `type` sends for an empty text. A `press`
+without a ref goes to whatever has the focus, as before.
+
+1. **Every live frame counts.** Before the key is sent, Wisp accounts for every frame in the tab, not only the documents that registered: frames still loading, frames whose load never ends, blank frames, and frames in shadow roots. A frame that has not loaded has no helper and cannot stop keys. It does not block the key, because real adverts leave such frames on ordinary pages; instead the page is kept busy for much longer (150 ms) while the key is sent, so the focus cannot move there. A frame that does not answer at all does block it.
+2. **Fail closed.** Each other document must confirm that it is stopping keys. No answer, a wrong answer, or a document that appeared or was replaced since means the key is not sent. The stop lasts until Wisp lifts it, on every way out, errors included. A long expiry is only a safety net for a Wisp that dies; it can never run out between the confirmation and the key.
+3. **The whole key is stopped.** `keydown`, `keypress` and `keyup`, plus anything else the key would cause in the wrong document (text input, default actions), are stopped in the other documents. The stop is lifted only after the key-up has been handled.
+4. **The stop survives `document.open()`.** Asking a document to stop keys also puts the listeners back. So does whatever Wisp relies on to confirm the key's arrival. Page code cannot run before the stop in the event's path; if it can in some case, README says which.
+5. **Arrival is checked.** After sending, Wisp checks that the ref's own document received the key. If another document stopped it, or the ref's document is still there and saw nothing, the step fails. A document that has gone because the key submitted a form or followed a link is a success.
+6. **Errors.** When the key was not sent because a frame could not be checked: `the key was not sent, because a frame on this page is not answering; try again`. All other failures keep the existing `is not editable` error. No key is ever sent twice.
+7. **Genuine use keeps working.** A frame that is merely slow gets a short wait (at most 2 seconds in all) before the refusal. A page with an ordinary slow, lazy or never-ending advert frame still accepts keys, wherever the ref is. Enter submitting a form, Tab moving the focus, arrows in lists, keys in editors, and keys in nested frames all work. A press on a page with no other frames is not noticeably slower.
+8. **README is accurate.** It says exactly what remains after this round, tried and not guessed, and no more reassuringly than that.

@@ -45,8 +45,16 @@ untrusted-content block, because the website chooses them.
   iframe, most clicks are therefore refused as `covered`. So are clicks on something that keeps moving away. A hostile
   page which embeds another site can still move it in the last few milliseconds before the press.
 - `type` puts text only into the ref's own page. If another frame takes the focus first, it fails with `is not editable`.
-- `press` with a ref is stopped in every other frame that Wisp knows. WebKit decides where a key goes when it arrives, so
-  a hostile page could still catch one key with a frame it created in that same moment. The key can also get lost.
+- `press` with a ref, and the delete key of `type` with an empty text, first tell every other frame to stop keys and wait
+  up to 2 seconds for all of them to confirm it. If one does not answer, the key is not sent. A frame that has not
+  loaded (an advert that never answers, `loading="lazy"`, `javascript:`) cannot stop keys, and does not block them.
+- WebKit gives a key to the frame that has the focus when it is sent, so Wisp keeps the page busy while it sends one:
+  20 ms, or 150 ms if there is a frame that has not loaded, and for the first key. If macOS ever took longer, a hostile
+  page could still catch that key, with a frame that has not loaded or whose document it reopened with
+  `document.open()`. There its own listeners come before Wisp's. This is tried on macOS 27 only.
+- A key can also get lost or caught. Then the step fails with `is not editable`, unless the ref's page has gone
+  meanwhile: that counts as success, as after a submitted form. If only the `keyup` goes astray, the step succeeds. If a
+  key moves the focus to another frame, its `keyup` is not sent.
 - `dialog: accept` and `prompt_text` answer only the page or frame that the step acts on. A page that the step opens gets
   its dialogs dismissed.
 - `read` stops after 1,000,000 characters in all, or 20,000 elements in one frame, and says so.

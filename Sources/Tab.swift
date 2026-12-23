@@ -80,6 +80,8 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     guard let w = m.webView, let tab = Tab.byView[ObjectIdentifier(w)], let body = m.body as? [String: Any] else { return }
     if let token = body["token"] as? String, let path = body["path"] as? [Int] {
       tab.register(token, path, body["persisted"] as? Bool ?? false, m.frameInfo)
+    } else if let answer = body["answer"] as? [String: Any], let token = body["token"] as? String {
+      tab.answered?(token, answer)
     } else if let lines = body["lines"] as? [[String]] {
       tab.console += lines  // cleaned only when they are shown
       let extra = max(0, tab.console.count - 200)
@@ -109,6 +111,8 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
   var shown: Bool { shownWindow != nil }
 
   var docs = [Doc]()
+  static var typed = false  // the first key takes macOS far longer than the rest
+  var answered: ((String, [String: Any]) -> Void)?  // takes what __wisp.hold() says
   private var saved = [(token: String, docs: [Doc])]()
 
   var phase = Phase.idle, navSeq = 0, hasCommitted = false
@@ -267,7 +271,7 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
   }
 
   /// Races a deadline: evaluating can hang forever on a hung page or a cached frame.
-  private func raw(_ body: String, _ args: [String: Any], _ frame: WKFrameInfo?, _ world: WKContentWorld, _ deadline: Double) async throws -> Any {
+  func raw(_ body: String, _ args: [String: Any], _ frame: WKFrameInfo?, _ world: WKContentWorld, _ deadline: Double) async throws -> Any {
     try await withCheckedThrowingContinuation { (c: CheckedContinuation<Any, Error>) in
       var done = false
       let timer = DispatchWorkItem { if !done { done = true; c.resume(throwing: EvalTimeout()) } }
@@ -462,7 +466,7 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     return x == y
   }
   private static func bare(_ url: URL?) -> String { url?.absoluteString.split(separator: "#").first.map(String.init) ?? "" }
-  private static func hidden(_ o: Any, _ name: String) -> Any? {
+  static func hidden(_ o: Any, _ name: String) -> Any? {
     guard let o = o as? NSObject, o.responds(to: Selector((name))) else { return nil }
     return o.value(forKey: name)
   }

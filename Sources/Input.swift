@@ -96,13 +96,11 @@ extension Tab {
       p = Point(x: x, y: y)
     }
   }
-  private func key(_ chars: String, _ code: UInt16, _ mods: NSEvent.ModifierFlags = []) {
+  private func key(_ type: NSEvent.EventType, _ chars: String, _ code: UInt16, _ mods: NSEvent.ModifierFlags = []) {
     win.makeFirstResponder(web)
-    for type in [NSEvent.EventType.keyDown, .keyUp] {
-      if let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: mods, timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: win.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code) {
-        win.sendEvent(e)
-      }
+    if let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: mods, timestamp: ProcessInfo.processInfo.systemUptime,
+      windowNumber: win.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code) {
+      win.sendEvent(e)
     }
   }
   private func wheel(_ at: Point, dy: Int) {
@@ -266,7 +264,7 @@ extension Tab {
       if !text.isEmpty {
         guard try await helper(r, "insert", ["text": text])["yes"] as? Bool == true else { throw failure("noteditable", r, nil) }
       } else if !append {
-        try await only(r) { key("\u{7f}", 51) }
+        try await only(r) { key($0, "\u{7f}", 51); return true }
       }
       try await pause(0.05)
       guard let v = try? await helper(r, "read") else { return nil }
@@ -372,37 +370,125 @@ extension Tab {
       }
       if onSelect { throw WispError("arrow keys would open this select; use a select step") }
     }
-    let send = {
+    let send = { (type: NSEvent.EventType) -> Bool in
       self.win.makeFirstResponder(self.web)
-      if mods.contains(.command) && rest.lowercased() == "a" { self.web.selectAll(nil) } else { self.key(chars, code, mods) }
+      if mods.contains(.command) && rest.lowercased() == "a" { self.web.selectAll(nil); return false }
+      self.key(type, chars, code, mods)
+      return true
     }
     if let r { return try await only(r, need, send) }
     try notShown()
-    send()
+    if send(.keyDown) { _ = send(.keyUp) }
   }
 
   /// Sends a key meant for the ref. WebKit gives it to whatever has the focus when it arrives, so every other document
-  /// is told to stop it meanwhile.
-  private func only(_ r: Ref, _ need: String = "yes", _ send: () -> Void) async throws {
-    _ = await mute(except: r.doc, 1000)
-    guard try await helper(r, "focused")[need] as? Bool == true else {
-      _ = await mute(except: r.doc, 0)
-      throw failure("noteditable", r, nil)
+  /// is told to stop it first.
+  private func only(_ r: Ref, _ need: String = "yes", _ send: (NSEvent.EventType) -> Bool) async throws {
+    // A document that is born meanwhile stops keys from its first moment, also if it replaces the ref's.
+    let scripts = web.configuration.userContentController, remove = Selector(("_removeUserScript:"))
+    let born = WKUserScript(source: "__wisp.hush()", injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Tab.world)
+    let removable = scripts.responds(to: remove)
+    if removable { scripts.addUserScript(born) }
+    let hold = await hush(r.doc.token)
+    var problem: Error?
+    do {
+      guard let hold else { throw WispError("the key was not sent, because a frame on this page is not answering; try again") }
+      try await deliver(r, need, hold, send)
+    } catch { problem = error }
+    if removable { scripts.perform(remove, with: born) }
+    var jobs = [Task<Bool, Never>]()
+    for t in relatives {  // popups share the scripts
+      for f in await t.liveFrames(1) ?? t.docs.map(\.frame) {
+        jobs.append(Task { @MainActor in (try? await t.raw("return __wisp.lift()", [:], f, Tab.world, 1)) as? Bool == true })
+      }
     }
-    try notShown()
-    send()
-    guard docs.count > 1 else { return }
-    try await pause(0.05)
-    if await mute(except: r.doc, 0) { throw failure("noteditable", r, nil) }
+    for job in jobs where await job.value { problem = failure("noteditable", r, nil) }
+    if let problem { throw problem }
   }
 
-  /// Says whether any of those documents stopped a key since the last call.
-  private func mute(except own: Doc, _ ms: Int) async -> Bool {
-    let jobs = docs.filter { $0.id != own.id }.map { d in
-      Task { @MainActor in (try? await eval("return __wisp.mute(t,ms)", ["t": d.token, "ms": ms], frame: d.frame, deadline: 1)) as? Bool == true }
+  /// `send` says whether the page hears of the key at all.
+  private func deliver(_ r: Ref, _ need: String, _ hold: Int, _ send: (NSEvent.EventType) -> Bool) async throws {
+    guard try await ask(r, "focused(t,n)", hold)?[need] as? Bool == true else { throw failure("noteditable", r, nil) }
+    try notShown()
+    guard send(.keyDown), let now = try await heard(r, "keydown") else { return }
+    guard now["last"] as? String != "" else { throw failure("noteditable", r, nil) }
+    // The key may have moved the focus to another frame. Then nobody needs its key-up.
+    guard let then = try await ask(r, "heard(t)", hold), hold == 0 || then["here"] as? Bool == true, !shown else { return }
+    if send(.keyUp) { _ = try await heard(r, "keyup") }
+    Tab.typed = true
+  }
+  /// Asks the ref's document where the focus is. WebKit addresses a key to the frame that has the focus when it is sent,
+  /// so unless there is no other frame, the page is then kept busy for `hold` ms: the focus cannot move before the key is on its way.
+  private func ask(_ r: Ref, _ question: String, _ hold: Int) async throws -> [String: Any]? {
+    let args: [String: Any] = ["t": r.doc.token, "n": r.n]
+    if hold == 0 { return try? await eval("return __wisp.\(question)", args, frame: r.doc.frame) as? [String: Any] }
+    defer { answered = nil }
+    return await withCheckedContinuation { c in
+      var done = false
+      let finish = { (a: [String: Any]?) in if !done { done = true; c.resume(returning: a) } }
+      answered = { if $0 == r.doc.token { finish($1) } }
+      web.callAsyncJavaScript("__wisp.hold(__wisp.\(question),\(Tab.typed ? hold : 150))", arguments: args, in: r.doc.frame, in: Tab.world) { _ in finish(nil) }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 5) { finish(nil) }
     }
-    var any = false
-    for job in jobs where await job.value { any = true }
-    return any
+  }
+  /// Waits until the ref's document has had that event. Nil if the document is gone, as after a submitted form.
+  private func heard(_ r: Ref, _ type: String) async throws -> [String: Any]? {
+    var now: [String: Any]?
+    for _ in 0..<100 {
+      do { now = try await eval("return __wisp.heard(t)", ["t": r.doc.token], frame: r.doc.frame) as? [String: Any] }
+      catch { now = nil }
+      if now == nil || now?["last"] as? String == type { break }
+      try await pause(0.005)
+    }
+    try healthy()
+    if now == nil { try await pause(0.05) }  // nobody says when the key has been handled, and the others must stop it until then
+    return now
+  }
+
+  /// Tells every document but the ref's to stop keys, and waits at most 2 seconds until all have confirmed it and no
+  /// frame has come or changed since. Returns how long to keep the page busy per key event, or nil to send no key.
+  private func hush(_ own: String) async -> Int? {
+    let end = Date() + 2
+    var last = [String]()
+    while end.timeIntervalSinceNow > 0 {
+      guard let now = await liveFrames(end.timeIntervalSinceNow) else { break }
+      let jobs = now.map { f in
+        Task { @MainActor in
+          (try? await raw("return window.__wisp ? __wisp.hush(own) : ''", ["own": own], f, Tab.world, max(0, end.timeIntervalSinceNow))) as? String
+        }
+      }
+      var answers = [String]()
+      for job in jobs { if let a = await job.value { answers.append(a) } }
+      if answers.count == now.count {
+        if now.count == 1 { return 0 }
+        // A frame that has not loaded has no helper and cannot stop keys, so the focus must not get there for much longer.
+        if answers == last { return answers.contains("") ? 150 : 20 }
+        last = answers
+      } else {
+        last = []
+        try? await pause(0.05)
+      }
+    }
+    return nil
+  }
+  /// Every frame of the tab, also those that are still blank or in shadow roots. Nil if WebKit does not say.
+  private func liveFrames(_ deadline: Double) async -> [WKFrameInfo?]? {
+    let list = Selector(("_frames:"))
+    guard web.responds(to: list) else { return docs.count == 1 ? [docs[0].frame] : nil }
+    return await withCheckedContinuation { c in
+      var done = false
+      let finish = { (all: [WKFrameInfo?]?) in if !done { done = true; c.resume(returning: all) } }
+      let got: @convention(block) (NSObject?) -> Void = { root in
+        var all = [WKFrameInfo?](), next = root.map { [$0] } ?? []
+        while let node = next.popLast() {
+          guard let info = Tab.hidden(node, "info") as? WKFrameInfo else { return finish(nil) }
+          all.append(info)
+          next += Tab.hidden(node, "childFrames") as? [NSObject] ?? []
+        }
+        finish(all.isEmpty ? nil : all)
+      }
+      web.perform(list, with: unsafeBitCast(got, to: AnyObject.self))
+      DispatchQueue.main.asyncAfter(deadline: .now() + deadline) { finish(nil) }
+    }
   }
 }

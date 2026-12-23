@@ -42,10 +42,11 @@ let helperJS = #"""
   let pointer = null;
   const moved = e => { if (e.isTrusted) pointer = e.type === 'mouseout' ? null : {path: e.composedPath(), x: e.clientX, y: e.clientY}; };
   // While a press step is meant for another document, keys that arrive here are stopped.
-  let muteUntil = 0, stopped = false;
+  let hushed = 0, stopped = false, heard = '';
   const keyed = e => {
-    if (!e.isTrusted || performance.now() >= muteUntil) return;
-    stopped = true;
+    if (!e.isTrusted) return;
+    if (performance.now() >= hushed) { heard = e.type === 'keyup' ? 'keyup' : 'keydown'; return; }
+    if (e.type !== 'keyup') stopped = true;
     e.preventDefault();
     e.stopImmediatePropagation();
   };
@@ -67,12 +68,12 @@ let helperJS = #"""
     addEventListener('focusin', entered, true);
     addEventListener('click', clicked, true);
     for (const n of ['mouseover','mousemove','mouseout']) addEventListener(n, moved, true);
-    addEventListener('keydown', keyed, true);
+    for (const n of ['keydown','keypress','keyup']) addEventListener(n, keyed, true);
     addEventListener('wisp-console', logged, true);
     addEventListener('pagehide', left, true);
     if (window === window.parent) addEventListener('pageshow', shown);
   };
-  const left = e => { if (e.isTrusted) spill(); };
+  const left = e => { if (e.isTrusted) { hushed = 0; spill(); } };
   const shown = e => { if (e.persisted) post(true); };
   listen();
   const shadowOf = e => { const r = G(e, 'shadowRoot'); if (r) watch(r); return r; };
@@ -179,7 +180,8 @@ let helperJS = #"""
   };
   // A document with a focused child frame also says that it has the focus.
   const inFrame = () => !!deepActive() && isFrame(deepActive());
-  const focus = el => ({yes: holds(el), here: M(document, 'hasFocus') && !inFrame()});
+  const here = () => M(document, 'hasFocus') && !inFrame();
+  const focus = el => ({yes: holds(el), here: here()});
   const deepActive = () => {
     let a = G(document, 'activeElement');
     while (a && shadowOf(a) && shadowOf(a).activeElement) a = shadowOf(a).activeElement;
@@ -416,13 +418,21 @@ let helperJS = #"""
       return focus(el);
     },
     focused: (t, n) => { const el = get(t, n); return el ? focus(el) : stale; },
-    // Stops keys here for a while, or with 0 lets them through. Says whether one was stopped since the last call.
-    mute: (t, ms) => {
-      if (t !== token) return false;
-      const was = stopped;
-      stopped = false;
-      muteUntil = ms && performance.now() + ms;
-      return was;
+    // Stops keys here until lift(), unless this is the document they are meant for. The limit is for a Wisp that dies.
+    hush: own => {
+      listen();
+      hushed = own === token ? 0 : performance.now() + 60000;
+      heard = '';
+      return token;
+    },
+    // Says whether a key was stopped.
+    lift: () => { const was = stopped; hushed = 0; stopped = false; return was; },
+    heard: t => t === token ? {last: heard, here: here()} : null,
+    // Answers at once, and then keeps the page busy: none of its code runs before the key that is sent meanwhile.
+    hold: (answer, ms) => {
+      webkit.messageHandlers.wisp.postMessage({token, answer});
+      const end = performance.now() + ms;
+      while (performance.now() < end);
     },
     choose: (t, n, append) => {
       const el = get(t, n);

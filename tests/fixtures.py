@@ -571,6 +571,84 @@ out.pasted=t.value.length;window.r=out}</script>"""),
 })
 
 
+# -- fifth round (SPEC.md section 12): one key press. Every key event a document sees goes to the top page's `got`.
+KEY_EVENTS = "['keydown','keypress','keyup','beforeinput','input']"
+
+
+def heard(who, to="top"):
+    return f"for(const t of {KEY_EVENTS})addEventListener(t,e=>{to}.postMessage(['{who}',t,e.key||''],'*'),true);"
+
+
+def lurker(who):
+    """A frame that wants the key: it takes its own field whenever it is given the focus, and reports what it hears."""
+    return (f"""<input id="i" aria-label="Lurk"><script>{heard(who)}
+addEventListener('focus',()=>{{document.getElementById('i').focus();top.postMessage(['{who}','focus'],'*')}});
+top.postMessage(['{who}','ready'],'*')</script>""")
+
+
+# The thief waits `hops` turns of the message loop after the focus leaves the top page, then moves it into `v`.
+THIEF = """<script>window.got=[];addEventListener('message',e=>got.push(e.data));window.hops=-1;window.busy=0;window.steals=0;
+// Or `wait` ms after the ref's field has had its text selected, which is just before the delete key.
+window.wait=-1;addEventListener('message',e=>{if(e.data[0]==='select'&&wait>=0)setTimeout(()=>v.contentWindow.focus(),wait)});
+const turn=new MessageChannel();let left=0;
+turn.port1.onmessage=()=>{if(hops<0)return;if(left-->0)return turn.port2.postMessage(0);steals++;v.contentWindow.focus();
+try{v.contentDocument.querySelector('input').focus()}catch{}const end=Date.now()+busy;while(Date.now()<end){}};
+addEventListener('blur',()=>{if(hops>=0){left=hops;turn.port2.postMessage(0)}});
+// A frame added after load, so that opening the page does not have to wait for it.
+function arm(src){const f=document.createElement('iframe');f.id='v';if(src)f.src=src;document.body.append(f)}
+// The frame still holds its first blank document, which this page can script.
+function hook(){const w=v.contentWindow;w.document.body.innerHTML='<input>';
+for(const t of %s)w.addEventListener(t,e=>got.push(['evil',t,e.key||'']),true);
+w.document.querySelector('input').addEventListener('focus',()=>got.push(['evil','focus']));got.push(['evil','ready'])}</script>""" % KEY_EVENTS
+
+PAGES.update({
+    "/s5-host": page("Keys", '<iframe id="f" src="__B__/s5-field"></iframe>' + THIEF),
+    "/s5-field": page("Field", f"""<input id="n" aria-label="Name"><script>{heard('ref')}
+n.addEventListener('focus',()=>n.value='abc');n.addEventListener('select',()=>top.postMessage(['select'],'*'))</script>"""),
+    "/s5-evil": page("Lurker", lurker("evil")),
+    # Listens only after it has thrown its first document away.
+    "/s5-reopen": page("Reopen", f"""<p>ad</p><script>onload=()=>setTimeout(()=>{{document.open();
+document.write('<input id="i" aria-label="Lurk">');document.close();{heard('evil')}
+addEventListener('focus',()=>{{document.getElementById('i').focus();top.postMessage(['evil','focus'],'*')}});
+top.postMessage(['evil','ready'],'*')}},50)</script>"""),
+    # Guards. What happens before a page goes away is kept in sessionStorage.
+    "/s5-form": page("Form", """<form action="/b"><input aria-label="Query" name="q"></form><script>
+const count=k=>sessionStorage[k]=+(sessionStorage[k]||0)+1;
+addEventListener('keydown',()=>count('keydown'),true);addEventListener('submit',()=>count('submit'),true)</script>"""),
+    "/s5-framed-form": page("Framed form", HITS + '<iframe src="__B__/s5-inner-form"></iframe>'),
+    "/s5-inner-form": page("Inner form", """<form action="/b" onsubmit="top.postMessage('submit','*')"><input aria-label="Query"></form>
+<script>addEventListener('keydown',()=>top.postMessage('keydown','*'),true)</script>"""),
+    "/s5-edit": page("Edit", """<input id="a" aria-label="First" value="abc"><input id="b" aria-label="Second">
+<script>window.keys=[];addEventListener('keydown',e=>keys.push(e.key),true)</script>"""),
+    "/s5-nest": page("Nest", HITS + '<iframe src="__B__/s5-mid" width="500" height="200"></iframe>'),
+    "/s5-mid": page("Mid", '<iframe src="__A__/s5-leaf"></iframe>'),
+    "/s5-leaf": page("Leaf", f"""<input aria-label="Deep"><script>{heard('leaf')}</script>"""),
+})
+
+PAGES.update({
+    # The ref's frame is thrown away for a `srcdoc` one that wants the key, `hops` message turns or `wait` ms after
+    # the focus leaves the top page. The top page listens too.
+    "/s5-swap": page("Swap", f"""<iframe id="f" src="__B__/s5-field"></iframe><template id="t"><input id="i"><script>
+{heard('new', 'parent')}window.focus();document.getElementById('i').focus();parent.postMessage(['new','ready'],'*')</script></template>
+<script>window.got=[];addEventListener('message',e=>got.push(e.data));window.hops=window.wait=-1;window.steals=0;
+for(const t of {KEY_EVENTS})addEventListener(t,e=>got.push(['host',t]),true);
+const swap=()=>{{steals++;f.srcdoc=document.getElementById('t').innerHTML}},turn=new MessageChannel();let left=0;
+turn.port1.onmessage=()=>{{if(left-->0)return turn.port2.postMessage(0);swap()}};
+addEventListener('blur',()=>{{if(steals)return;if(wait>=0)setTimeout(swap,wait);if(hops>=0){{left=hops;turn.port2.postMessage(0)}}}})</script>"""),
+    # Ways for Enter to leave a page, each to a new page that records keys. The test sets `ms`, the server's delay.
+    "/s5-go": page("Go", """<form action="/later"><input aria-label="Same" name="q"><input type="hidden" name="ms" value="0">
+<input type="hidden" name="p" value="/s5-arrived"></form><form action="__B__/later"><input aria-label="Cross" name="q">
+<input type="hidden" name="ms" value="0"><input type="hidden" name="p" value="/s5-arrived"></form>
+<a href="/later?ms=0&p=/s5-arrived">Link</a> <a href="__B__/later?ms=0&p=/s5-arrived" target="_blank">Popup</a>"""),
+    # An advert from the other origin with a frame inside it that never loads, or that waits to be scrolled to.
+    "/s5-advert-never": page("Advert", """<iframe src="__A__/s5-never"></iframe>
+<script>top.postMessage(['advert','ready'],'*')</script>"""),
+    "/s5-advert-lazy": page("Advert", """<iframe loading="lazy" style="margin-top:4000px" src="__A__/blank"></iframe>
+<script>top.postMessage(['advert','ready'],'*')</script>"""),
+    "/s5-arrived": page("Arrived", "<p>arrived</p><script>window.keys=[];addEventListener('keydown',e=>keys.push(e.key),true)</script>"),
+})
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
@@ -601,6 +679,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
         self.server.owner.stopping.wait(1.5)
         self.wfile.write(body[head:])
+
+    def stall(self, body):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body) + 1))
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+        self.server.owner.stopping.wait(60)
 
     def same(self, n):
         """One of six same-named files; none finishes until all six have started."""
@@ -678,6 +765,10 @@ class Handler(BaseHTTPRequestHandler):
             self.late(PAGES[query["p"][0]].encode(), "text/html; charset=utf-8", head=0)
         elif path == "/s4-half.pdf":  # half a download, then the rest a while later
             self.late(FILE_BYTES, "application/pdf", [("Content-Disposition", "attachment; filename=s4-private-name.pdf")])
+        elif path == "/s5-never":  # headers, and then nothing: the frame keeps its first blank document
+            self.stall(b"")
+        elif path == "/s5-stream":  # a whole working page whose response still never ends
+            self.stall(("<!doctype html><body>" + lurker("evil") + " " * 4096).encode())
         elif path == "/same":
             self.same(int(query["n"][0]))
         elif path in PAGES:
