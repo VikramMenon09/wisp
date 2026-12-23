@@ -648,6 +648,18 @@ addEventListener('blur',()=>{{if(steals)return;if(wait>=0)setTimeout(swap,wait);
     "/s5-arrived": page("Arrived", "<p>arrived</p><script>window.keys=[];addEventListener('keydown',e=>keys.push(e.key),true)</script>"),
 })
 
+PAGES.update({
+    # Opens a popup of /s5-host, which shares its user scripts.
+    "/s5-kin": page("Kin", """<button onclick="window.open('/s5-host')">Pop</button>""" + '<iframe id="f" src="__B__/s5-field"></iframe>' + THIEF),
+    # Throws its document away over and over, and listens on window and document at once every time.
+    "/s5-redoc": page("Redoc", f"""<script>window.n=0;
+const hear=e=>top.postMessage(['evil',e.type,e.key||''],'*');
+function again(){{document.open();for(const t of {KEY_EVENTS}){{addEventListener(t,hear,true);document.addEventListener(t,hear,true)}}
+addEventListener('focus',()=>{{document.getElementById('i').focus();top.postMessage(['evil','focus'],'*')}});
+document.write('<input id="i">');document.close();if(++n===3)top.postMessage(['evil','ready'],'*');setTimeout(again)}}
+onload=()=>setTimeout(again)</script>"""),
+})
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"

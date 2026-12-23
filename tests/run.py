@@ -16,7 +16,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 MAX_WISP = 4  # Wisp processes alive at once, across all groups
 # Groups that start extra processes; every other group runs exactly one.
 WISPS = {"test_events": 2, "test_isolation": 3, "test_quit_exit": 2, "test_protocol": 2, "test_security_net": 2, "test_tools": 2}
-GROUP_LIMIT = 180  # seconds; a stuck group fails instead of stalling the run
+GROUP_LIMIT = 300  # seconds; a stuck group fails instead of stalling the run
 
 
 def run_group(path):

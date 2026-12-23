@@ -48,10 +48,13 @@ untrusted-content block, because the website chooses them.
 - `press` with a ref, and the delete key of `type` with an empty text, first tell every other frame to stop keys and wait
   up to 2 seconds for all of them to confirm it. If one does not answer, the key is not sent. A frame that has not
   loaded (an advert that never answers, `loading="lazy"`, `javascript:`) cannot stop keys, and does not block them.
-- WebKit gives a key to the frame that has the focus when it is sent, so Wisp keeps the page busy while it sends one:
-  20 ms, or 150 ms if there is a frame that has not loaded, and for the first key. If macOS ever took longer, a hostile
-  page could still catch that key, with a frame that has not loaded or whose document it reopened with
-  `document.open()`. There its own listeners come before Wisp's. This is tried on macOS 27 only.
+- WebKit gives a key to the frame that has the focus when it is sent. So if the page has another frame, Wisp keeps it busy
+  for 150 ms per key event (`keydown` and `keyup`). Sending a key took far less in every try, on macOS 27 only. If it
+  ever took longer, a hostile page could still catch that key, with a frame that has not loaded or whose document it
+  reopened with `document.open()`. There its own listeners come before Wisp's.
+- If the ref's page does not report the key, or has gone, the other frames stop keys for 200 ms more. A key that came
+  even later could reach any frame.
+- A tab and its popups take turns with these keys: a `press` with a ref waits for one that is under way in the other tab.
 - A key can also get lost or caught. Then the step fails with `is not editable`, unless the ref's page has gone
   meanwhile: that counts as success, as after a submitted form. If only the `keyup` goes astray, the step succeeds. If a
   key moves the focus to another frame, its `keyup` is not sent.

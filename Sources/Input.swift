@@ -384,17 +384,22 @@ extension Tab {
   /// Sends a key meant for the ref. WebKit gives it to whatever has the focus when it arrives, so every other document
   /// is told to stop it first.
   private func only(_ r: Ref, _ need: String = "yes", _ send: (NSEvent.EventType) -> Bool) async throws {
+    try await keys.take { try await alone(r, need, send) }
+  }
+  private func alone(_ r: Ref, _ need: String, _ send: (NSEvent.EventType) -> Bool) async throws {
     // A document that is born meanwhile stops keys from its first moment, also if it replaces the ref's.
     let scripts = web.configuration.userContentController, remove = Selector(("_removeUserScript:"))
     let born = WKUserScript(source: "__wisp.hush()", injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Tab.world)
     let removable = scripts.responds(to: remove)
     if removable { scripts.addUserScript(born) }
     let hold = await hush(r.doc.token)
-    var problem: Error?
+    var problem: Error?, unheard = false
     do {
       guard let hold else { throw WispError("the key was not sent, because a frame on this page is not answering; try again") }
-      try await deliver(r, need, hold, send)
+      try await deliver(r, need, hold, &unheard, send)
     } catch { problem = error }
+    // The key may still be on its way. A task of its own, so that a cancelled call waits too.
+    if unheard { await Task { try? await pause(0.2) }.value }
     if removable { scripts.perform(remove, with: born) }
     var jobs = [Task<Bool, Never>]()
     for t in relatives {  // popups share the scripts
@@ -407,15 +412,17 @@ extension Tab {
   }
 
   /// `send` says whether the page hears of the key at all.
-  private func deliver(_ r: Ref, _ need: String, _ hold: Int, _ send: (NSEvent.EventType) -> Bool) async throws {
+  private func deliver(_ r: Ref, _ need: String, _ hold: Int, _ unheard: inout Bool, _ send: (NSEvent.EventType) -> Bool) async throws {
     guard try await ask(r, "focused(t,n)", hold)?[need] as? Bool == true else { throw failure("noteditable", r, nil) }
     try notShown()
-    guard send(.keyDown), let now = try await heard(r, "keydown") else { return }
+    unheard = send(.keyDown)
+    guard unheard, let now = try await heard(r, "keydown") else { return }
     guard now["last"] as? String != "" else { throw failure("noteditable", r, nil) }
+    unheard = false
     // The key may have moved the focus to another frame. Then nobody needs its key-up.
     guard let then = try await ask(r, "heard(t)", hold), hold == 0 || then["here"] as? Bool == true, !shown else { return }
-    if send(.keyUp) { _ = try await heard(r, "keyup") }
-    Tab.typed = true
+    unheard = send(.keyUp)
+    if unheard, try await heard(r, "keyup")?["last"] as? String == "keyup" { unheard = false }
   }
   /// Asks the ref's document where the focus is. WebKit addresses a key to the frame that has the focus when it is sent,
   /// so unless there is no other frame, the page is then kept busy for `hold` ms: the focus cannot move before the key is on its way.
@@ -427,7 +434,7 @@ extension Tab {
       var done = false
       let finish = { (a: [String: Any]?) in if !done { done = true; c.resume(returning: a) } }
       answered = { if $0 == r.doc.token { finish($1) } }
-      web.callAsyncJavaScript("__wisp.hold(__wisp.\(question),\(Tab.typed ? hold : 150))", arguments: args, in: r.doc.frame, in: Tab.world) { _ in finish(nil) }
+      web.callAsyncJavaScript("__wisp.hold(__wisp.\(question),\(hold))", arguments: args, in: r.doc.frame, in: Tab.world) { _ in finish(nil) }
       DispatchQueue.main.asyncAfter(deadline: .now() + 5) { finish(nil) }
     }
   }
@@ -441,7 +448,6 @@ extension Tab {
       try await pause(0.005)
     }
     try healthy()
-    if now == nil { try await pause(0.05) }  // nobody says when the key has been handled, and the others must stop it until then
     return now
   }
 
@@ -461,8 +467,8 @@ extension Tab {
       for job in jobs { if let a = await job.value { answers.append(a) } }
       if answers.count == now.count {
         if now.count == 1 { return 0 }
-        // A frame that has not loaded has no helper and cannot stop keys, so the focus must not get there for much longer.
-        if answers == last { return answers.contains("") ? 150 : 20 }
+        // Frames that have not loaded, or that are made after this, cannot stop keys. So the focus must not get there for long.
+        if answers == last { return 150 }
         last = answers
       } else {
         last = []

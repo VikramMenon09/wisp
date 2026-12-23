@@ -735,3 +735,13 @@ without a ref goes to whatever has the focus, as before.
 6. **Errors.** When the key was not sent because a frame could not be checked: `the key was not sent, because a frame on this page is not answering; try again`. All other failures keep the existing `is not editable` error. No key is ever sent twice.
 7. **Genuine use keeps working.** A frame that is merely slow gets a short wait (at most 2 seconds in all) before the refusal. A page with an ordinary slow, lazy or never-ending advert frame still accepts keys, wherever the ref is. Enter submitting a form, Tab moving the focus, arrows in lists, keys in editors, and keys in nested frames all work. A press on a page with no other frames is not noticeably slower.
 8. **README is accurate.** It says exactly what remains after this round, tried and not guessed, and no more reassuringly than that.
+
+---
+
+# 13. Sixth security round: what a review of section 12 found (overrides everything above where they differ)
+
+1. **One key at a time per family.** A tab and its popups (`relatives`) share user scripts, and lifting the stop reaches all of them. So from the first `hush` to the last `lift`, only one key sent for a ref runs in the whole family; another waits its turn and then succeeds. A tab that closes, crashes or hangs, and a cancelled call, never leave the others waiting for good. Unrelated tabs do not wait.
+2. **The long freeze whenever there is another frame.** With more than one live frame the page is kept busy 150 ms per key event, whatever the frames answered and whether or not a key was sent before. A page with one frame is not slowed.
+3. **The stop outlasts an unheard key.** When the ref's document did not report the event, or has gone, the stop stays for at least 200 ms more, counted from when Wisp gives up waiting, before it is lifted. A key that was reported is not delayed.
+4. **After `document.open()`.** A page listener added right after `document.open()` in another frame gets no key.
+5. **README is accurate**, as in section 12: it names what remains and takes out what no longer does.

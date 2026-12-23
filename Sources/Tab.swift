@@ -91,6 +91,17 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
   }
 }
 
+/// Lets one caller in at a time. Those who wait get in when the one before is done, cancelled or failed.
+@MainActor final class Turn {
+  private var busy = false, queue = [CheckedContinuation<Void, Never>]()
+  func take<T>(_ body: () async throws -> T) async throws -> T {
+    if busy { await withCheckedContinuation { queue.append($0) } } else { busy = true }
+    defer { if queue.isEmpty { busy = false } else { queue.removeFirst().resume() } }
+    try Task.checkCancellation()
+    return try await body()
+  }
+}
+
 @MainActor final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, NSWindowDelegate {
   static let world = WKContentWorld.world(name: "wisp")
   static let size = NSSize(width: 1280, height: 800)
@@ -111,7 +122,6 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
   var shown: Bool { shownWindow != nil }
 
   var docs = [Doc]()
-  static var typed = false  // the first key takes macOS far longer than the rest
   var answered: ((String, [String: Any]) -> Void)?  // takes what __wisp.hold() says
   private var saved = [(token: String, docs: [Doc])]()
 
@@ -132,7 +142,8 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
   var uploadBlocked = false  // another frame's chooser was open, and WebKit drops any that is asked for meanwhile
   var job: DownloadJob?
 
-  private var busy = false, queue = [CheckedContinuation<Void, Never>]()
+  private let turn = Turn()
+  private(set) var keys = Turn()  // one for a tab and its popups: they share scripts, and lifting the stop reaches them all
 
   static func configuration(_ store: WKWebsiteDataStore) -> WKWebViewConfiguration {
     let c = WKWebViewConfiguration()
@@ -199,12 +210,7 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     window.close()
   }
 
-  func exclusive<T>(_ body: () async throws -> T) async throws -> T {
-    if busy { await withCheckedContinuation { queue.append($0) } } else { busy = true }
-    defer { if queue.isEmpty { busy = false } else { queue.removeFirst().resume() } }
-    try Task.checkCancellation()
-    return try await body()
-  }
+  func exclusive<T>(_ body: () async throws -> T) async throws -> T { try await turn.take(body) }
 
   // MARK: events
 
@@ -615,6 +621,7 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     if Tab.all.values.filter({ $0.popupOf == id }).count >= 3 { event("popup blocked: too many popups"); return nil }
     let t = Tab(c)  // shares this tab's content controller and data store
     t.family = family
+    t.keys = keys
     t.popupOf = id
     t.opener = self
     t.shared = shared

@@ -246,6 +246,62 @@ class KeyTest(WispCase):
     def test_key_in_a_popup_opened_by_enter(self):
         self.leaving("link", "Popup")
 
+    # -- SPEC.md section 13: a tab and its popup
+    def family(self):
+        """Two related tabs, each with a ref in a cross-origin frame and a frame that wants the key."""
+        a = self.open("/s5-kin")
+        b = re.search(r"popup: (t\d+)", self.click(a, "button", "Pop").text)[1]
+        refs = {}
+        for tab in (a, b):
+            self.poll(lambda: self.js(tab, "return !!window.got"), "the page")
+            self.js(tab, f"arm({json.dumps(self.url('/s5-evil', 'b'))})")
+            self.poll(lambda: self.js(tab, "return got.some(g => g[1] === 'ready')"), "the lurking frame")
+            refs[tab] = self.ref(tab, "textbox", "Name")
+        return a, b, refs
+
+    def pending(self, tab, ref):
+        return self.wisp.start("act", tab=tab, steps=[{"do": "press", "key": "x", "ref": ref}])
+
+    def test_presses_in_related_tabs_at_once_both_succeed_and_leak_nothing(self):
+        a, b, refs = self.family()
+        for tab in (a, b):  # also: take the focus as soon as the ref's document has the keydown
+            self.js(tab, "window.late = false; addEventListener('message', e => { if (late && e.data[0] === 'ref' "
+                         "&& e.data[1] === 'keydown') v.contentWindow.focus() })")
+        leaks, failed, taken = [], [], 0
+        # -1: the theft comes after the keydown, so both must succeed. Otherwise it may come first and fail the press.
+        for n, hops in enumerate((-1,) * 10 + HOPS):
+            for tab in (a, b):
+                self.js(tab, f"hops = -1; document.activeElement.blur(); window.focus(); got.length = 0; "
+                             f"late = {json.dumps(hops < 0)}; hops = {hops}")
+            calls = [(tab, self.pending(tab, refs[tab])) for tab in ((a, b) if n % 2 else (b, a))]
+            for tab, call in calls:
+                result = call.result()
+                seen = self.js(tab, "hops = -1; return got")
+                stolen = any(g[:2] == ["evil", "focus"] for g in seen)
+                taken += stolen
+                leaks += [(n, g[1]) for g in seen if g[0] == "evil" and g[1] in KEYS]
+                arrived = ["ref", "keydown", "x"] in seen
+                if (result.is_error and (hops < 0 or not stolen)) or (not result.is_error and not arrived):
+                    failed.append((n, hops, result.head))
+        self.assertEqual((leaks, failed), ([], []), "(pair, event) leaked; (pair, hops, result) failed")
+        self.assertGreaterEqual(taken, 20, "the attack did not run: the frames rarely got the focus")
+
+    def test_listeners_added_right_after_document_open_hear_nothing(self):
+        tab, ref = self.host("/s5-redoc")
+        self.steal(tab, ref)
+
+    def test_closing_a_related_tab_leaves_the_other_able_to_press(self):
+        for closed in (0, 1):  # the tab whose press was asked for first, then the one that waits behind it
+            *tabs, refs = self.family()
+            self.js(tabs[0], "setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end) {} })")
+            calls = [self.pending(tab, refs[tab]) for tab in tabs]
+            self.wisp.call("tabs", close=tabs[closed])
+            other = 1 - closed
+            self.assertTrue(calls[closed].result(15).is_error, "the press was over before the tab was closed")
+            self.ok(calls[other].result(15))
+            self.ok(self.act(tabs[other], {"do": "press", "key": "y", "ref": refs[tabs[other]]}))
+            self.wisp.call("tabs", close=tabs[other])
+
 
 if __name__ == "__main__":
     unittest.main()
