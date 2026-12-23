@@ -16,6 +16,11 @@ class ActTest(WispCase):
         self.assertEqual(result.head, f"tab={tab} status=200 url={self.url('/clicks')} steps=1/1")
         self.assertEqual(self.js(tab, "return [log, trusted]"), [["hit"], True])
 
+    def test_click_has_reached_a_busy_page_when_act_returns(self):
+        tab = self.open("/slow-press")
+        self.click(tab, "button", "Slow")
+        self.assertEqual(self.js(tab, "return log"), ["hit"])
+
     def test_type(self):
         tab = self.open("/type")
 

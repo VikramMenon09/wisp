@@ -66,6 +66,7 @@ func key(_ id: Any?) -> String? {
 }
 
 @MainActor func handle(_ line: Data) {
+  if quitting { return }
   guard let parsed = try? JSONSerialization.jsonObject(with: line, options: .fragmentsAllowed) else { return fail(nil, -32700, "Parse error") }
   guard let m = parsed as? [String: Any] else { return fail(nil, -32600, "Invalid Request") }
   let rawID = m["id"]
@@ -143,10 +144,36 @@ func readInput() {
     if !discarding { buffer.append(contentsOf: rest) }
     if buffer.count > maxLine { buffer = Data(); discarding = true }
   }
-  DispatchQueue.global().asyncAfter(deadline: .now() + 1) { _exit(0) }
-  DispatchQueue.main.async { exit(0) }
+  quit()
 }
 
+@MainActor var quitting = false
+/// Called when stdin closes and for each signal, on any thread.
+func quit() {
+  DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) { _exit(0) }  // in case WebKit never answers
+  Task { @MainActor in
+    if quitting { return }
+    if profiles.isEmpty { exit(0) }
+    quitting = true
+    for call in calls.values { call.cancel() }  // a call that returned now could have stored something too late
+    let sent = Tab.all.values.map { t in Task { await t.delivered() } }
+    for tab in sent { await tab.value }
+    for store in profiles.values { await flush(store) }
+    exit(0)
+  }
+}
+
+/// WebKit keeps localStorage writes in memory for a moment, so ask it to write them now.
+@MainActor func flush(_ store: WKWebsiteDataStore) async {
+  let write = Selector(("_sendNetworkProcessPrepareToSuspend:"))
+  guard store.responds(to: write) else { try? await pause(0.6); return }  // WebKit's own timer was measured at under 0.6 s
+  await withCheckedContinuation { c in
+    let done: @convention(block) () -> Void = { c.resume() }
+    store.perform(write, with: unsafeBitCast(done, to: AnyObject.self))
+  }
+}
+
+var signals = [DispatchSourceSignal]()
 let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "driving hidden web pages")
 
 if arguments.isEmpty {
@@ -163,6 +190,13 @@ if arguments.isEmpty {
          Tab.all.values.contains(where: { $0.shownWindow === w }) { return }
       RunLoop.main.perform(inModes: [.eventTracking, .common]) { MainActor.assumeIsolated { menu.cancelTrackingWithoutAnimation() } }
     }
+  }
+  for s in [SIGTERM, SIGINT] {
+    signal(s, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: s, queue: .global())
+    source.setEventHandler(handler: quit)
+    source.resume()
+    signals.append(source)
   }
   Thread.detachNewThread(readInput)
 } else {

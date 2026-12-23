@@ -67,23 +67,24 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
 @MainActor final class DownloadJob {
   var download: WKDownload?, dest: URL?, name = "", mime = "", from = "", error: String?, done = false  // dest is our temporary file
   // For a click only, as Tab.key names. Both stay empty until the press, and always for a URL that Wisp fetches itself.
-  var starters = Set<String>()  // frames that may start the download
-  var targets = Set<String>()  // frames whose latest navigation a starter began
+  var starters = Set<String>()  // frames whose current document may start the download
+  var targets = [String: String]()  // frames whose latest navigation a starter began, and its URL
+  var landing = Set<String>()  // frames about to show a document that a starter's navigation led to
   var accepted: NSObject?  // the one navigation action or response that was let through
 }
 
-/// Receives the helper's and the console hook's messages for every tab.
+/// Receives the helper's messages for every tab. No page-world code can reach it.
 @MainActor final class Router: NSObject, WKScriptMessageHandler {
   static let shared = Router()
   func userContentController(_ u: WKUserContentController, didReceive m: WKScriptMessage) {
     guard let w = m.webView, let tab = Tab.byView[ObjectIdentifier(w)], let body = m.body as? [String: Any] else { return }
-    if m.name == "wisp" {
-      if let token = body["token"] as? String, let path = body["path"] as? [Int] {
-        tab.register(token, path, body["persisted"] as? Bool ?? false, m.frameInfo)
-      }
-    } else if let level = body["level"] as? String, ["debug", "log", "info", "warn", "error"].contains(level), let text = body["text"] as? String {
-      tab.console.append("[\(level)] \(clean(text))")
-      if tab.console.count > 200 { tab.console.removeFirst(); tab.dropped += 1 }
+    if let token = body["token"] as? String, let path = body["path"] as? [Int] {
+      tab.register(token, path, body["persisted"] as? Bool ?? false, m.frameInfo)
+    } else if let lines = body["lines"] as? [[String]] {
+      tab.console += lines  // cleaned only when they are shown
+      let extra = max(0, tab.console.count - 200)
+      tab.console.removeFirst(extra)
+      tab.dropped += extra + (body["dropped"] as? Int ?? 0)
     }
   }
 }
@@ -119,10 +120,12 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
   var crashed = false, hung = false
   private var killing = false, lastPid: Int32 = 0
 
-  var console = [String](), dropped = 0
+  var console = [[String]](), dropped = 0  // [level, text]
   private var events = [String](), eventPage = [String]()
   var dialogAccept = false, promptText: String?
+  var dialogFrame: WKFrameInfo?  // of the document the current step acts on; only its dialogs get those answers
   var pendingUpload: (files: [URL], doc: String)?, uploadOutcome: String?  // doc is the token of the ref's document
+  var uploadBlocked = false  // another frame's chooser was open, and WebKit drops any that is asked for meanwhile
   var job: DownloadJob?
 
   private var busy = false, queue = [CheckedContinuation<Void, Never>]()
@@ -133,12 +136,20 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     c.preferences.inactiveSchedulingPolicy = .none
     c.mediaTypesRequiringUserActionForPlayback = .all
     c.preferences.javaScriptCanOpenWindowsAutomatically = false
+    // clipboardJS does not run in the blank document that a frame shows before its first load, so WebKit itself refuses too.
+    let set = Selector(("_setEnabled:forFeature:")), list = Selector(("_features"))
+    if c.preferences.responds(to: set), WKPreferences.responds(to: list),
+       let all = (WKPreferences.self as AnyObject).perform(list)?.takeUnretainedValue() as? [NSObject],
+       let paste = all.first(where: { hidden($0, "key") as? String == "DOMPasteAccessRequestsEnabled" }) {
+      typealias Set = @convention(c) (NSObject, Selector, Bool, NSObject) -> Void
+      unsafeBitCast(c.preferences.method(for: set), to: Set.self)(c.preferences, set, false, paste)
+    }
     let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
     c.applicationNameForUserAgent = "Version/\(major >= 26 ? major : major + 3) Safari/605.1.15 Wisp/1.0"
     let u = c.userContentController
     u.add(Router.shared, contentWorld: world, name: "wisp")
-    u.add(Router.shared, contentWorld: .page, name: "wispConsole")
     u.addUserScript(WKUserScript(source: helperJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: world))
+    u.addUserScript(WKUserScript(source: identityJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
     u.addUserScript(WKUserScript(source: clipboardJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
     u.addUserScript(WKUserScript(source: consoleJS, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
     return c
@@ -168,9 +179,12 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     Tab.byView[ObjectIdentifier(web)] = self
   }
 
-  func close() async {
-    guard Tab.all[id] != nil else { return }
+  /// Throws, with the tab still open, if it was put on the user's screen meanwhile.
+  func close(byPage: Bool = false) async throws {
+    if !hung && web.configuration.websiteDataStore.isPersistent { await delivered() }  // a profile's data must outlive the tab
     if hung { _ = await killProcess() }
+    guard Tab.all[id] != nil else { return }
+    if shown || !byPage { try notShown() }
     hide()
     Tab.all[id] = nil
     Tab.byView[ObjectIdentifier(web)] = nil
@@ -203,6 +217,9 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
   // MARK: evaluation
 
   func register(_ token: String, _ path: [Int], _ persisted: Bool, _ frame: WKFrameInfo) {
+    // The permission to start a download belongs to a document. A new popup starts out blank.
+    if let j = armed, let at = Tab.key(frame), !docs.contains(where: { $0.token == token }),
+       j.landing.remove(at) == nil, !(docs.isEmpty && path.isEmpty && frame.request.url?.absoluteString == "about:blank") { j.starters.remove(at) }
     if path.isEmpty {
       guard frame.isMainFrame else { return }
       let old = docs.first { $0.path.isEmpty }
@@ -224,6 +241,12 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
       docs.append(Doc(id: Tab.docCount, token: token, path: path, frame: frame))
       if docs.count % 200 == 0 { Task { await refreshDocs() } }
     }
+  }
+
+  /// Fetches the console lines that the pages have not sent yet.
+  func spill() async {
+    let jobs = docs.map { d in Task { @MainActor in _ = try? await raw("__wisp.spill(t)", ["t": d.token], d.frame, Tab.world, 1) } }
+    for job in jobs { await job.value }
   }
 
   /// Every frame says where it is now. Those that are gone or show another document are forgotten.
@@ -264,6 +287,16 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
       if !(await responds()) { hung = true }
       throw EvalTimeout()
     }
+  }
+
+  /// Returns once everything the page has stored so far has reached WebKit's network process. Page storage and
+  /// IndexedDB share one channel, so an answer to this question comes after them.
+  func delivered() async { _ = try? await raw("return (await indexedDB.databases()).length", [:], nil, Tab.world, 1) }
+
+  /// The title now. WebKit sends web.title in a page task of its own, which can run after didFinish, so the page is asked first.
+  func title() async -> String {
+    let own = try? await raw("return __wisp.title()", [:], nil, Tab.world, 1) as? String
+    return clean((own ?? "").isEmpty ? web.title ?? "" : own!, 300)
   }
 
   func responds() async -> Bool {
@@ -423,6 +456,12 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     if f.isMainFrame { return f.webView.flatMap { byView[ObjectIdentifier($0)]?.id } }
     return (hidden(f, "_handle").flatMap { hidden($0, "frameID") } as? NSNumber).map { "frame \($0)" }
   }
+  /// Whether both name the same document, or nil if WebKit does not say.
+  private static func same(_ a: WKFrameInfo?, _ b: WKFrameInfo?) -> Bool? {
+    guard let a, let b, let x = hidden(a, "_documentIdentifier") as? NSUUID, let y = hidden(b, "_documentIdentifier") as? NSUUID else { return nil }
+    return x == y
+  }
+  private static func bare(_ url: URL?) -> String { url?.absoluteString.split(separator: "#").first.map(String.init) ?? "" }
   private static func hidden(_ o: Any, _ name: String) -> Any? {
     guard let o = o as? NSObject, o.responds(to: Selector((name))) else { return nil }
     return o.value(forKey: name)
@@ -443,8 +482,8 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
       return decisionHandler(.cancel)
     }
     if let j = armed, let to = Tab.key(a.targetFrame) {
-      // A frame that someone else navigates no longer speaks for the click.
-      if mine { j.targets.insert(to) } else { j.targets.remove(to); j.starters.remove(to) }
+      // WebKit names the frame itself as the source of a history move, whoever made it, so that gives no permission.
+      if mine && a.navigationType != .backForward { j.targets[to] = Tab.bare(url) } else { j.targets[to] = nil; j.landing.remove(to) }
     }
     let s = url?.absoluteString ?? ""
     var ok = ["http", "https", "blob", "javascript"].contains(scheme) || s == "about:blank" || s.hasPrefix("about:blank#") || s.hasPrefix("about:blank?")
@@ -460,15 +499,17 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
   func webView(_ w: WKWebView, decidePolicyFor r: WKNavigationResponse, decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
     let http = r.response as? HTTPURLResponse
     let attachment = http?.value(forHTTPHeaderField: "Content-Disposition")?.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("attachment") ?? false
+    let to = r.isForMainFrame ? id : Tab.key(Tab.hidden(r, "_frame"))
+    var mine = false
+    if let j = armed, let to, let asked = j.targets[to] {
+      // An older navigation of the same frame can still answer. Without WebKit's word on who began this one, the address must match.
+      if let from = Tab.hidden(r, "_navigationInitiatingFrame") { mine = Tab.key(from).map(j.starters.contains) == true }
+      else { mine = asked == Tab.bare(r.response.url) }
+    }
     if !r.canShowMIMEType || (r.isForMainFrame && attachment) {
-      if let j = armed, j.accepted == nil, r.response.url?.scheme != "blob",
-         let to = r.isForMainFrame ? id : Tab.key(Tab.hidden(r, "_frame")), j.targets.contains(to) {
-        // An older navigation of the same frame can still answer, so check who began this one where WebKit says.
-        let from = Tab.hidden(r, "_navigationInitiatingFrame")
-        if from == nil || Tab.key(from).map(j.starters.contains) == true {
-          j.accepted = r
-          return decisionHandler(.download)
-        }
+      if let j = armed, mine, j.accepted == nil, r.response.url?.scheme != "blob" {
+        j.accepted = r
+        return decisionHandler(.download)
       }
       if r.isForMainFrame || armed != nil { event("download blocked; use the download tool") }
       if r.isForMainFrame {
@@ -480,6 +521,7 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
       nextStatus = http?.statusCode
       nextMime = mimeName(r.response.mimeType ?? "text/html")
     }
+    if let j = armed, let to { if mine { j.landing.insert(to) } else { j.landing.remove(to) } }
     decisionHandler(.allow)
   }
 
@@ -576,7 +618,8 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     event("popup: \(t.id)")
     return t.web
   }
-  func webViewDidClose(_ w: WKWebView) { if shown { closeWanted = true } else { Task { await close() } } }
+  func webViewDidClose(_ w: WKWebView) { closeWanted = true; closeForPage() }
+  private func closeForPage() { if !shown { Task { try? await close(byPage: true) } } }  // if shown, hide() asks again
 
   // Dialogs are answered at once so they can never block the page.
   func webView(_ w: WKWebView, runJavaScriptAlertPanelWithMessage m: String, initiatedByFrame f: WKFrameInfo,
@@ -586,13 +629,15 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
   }
   func webView(_ w: WKWebView, runJavaScriptConfirmPanelWithMessage m: String, initiatedByFrame f: WKFrameInfo,
                completionHandler: @escaping @MainActor (Bool) -> Void) {
-    event("dialog confirm -> \(dialogAccept ? "accepted" : "dismissed")", "dialog confirm: \(clean(m))")
-    completionHandler(dialogAccept)
+    let yes = dialogAccept && Tab.same(f, dialogFrame) == true
+    event("dialog confirm -> \(yes ? "accepted" : "dismissed")", "dialog confirm: \(clean(m))")
+    completionHandler(yes)
   }
   func webView(_ w: WKWebView, runJavaScriptTextInputPanelWithPrompt p: String, defaultText: String?, initiatedByFrame f: WKFrameInfo,
                completionHandler: @escaping @MainActor (String?) -> Void) {
-    event("dialog prompt -> \(dialogAccept ? "accepted" : "dismissed")", "dialog prompt: \(clean(p))")
-    completionHandler(dialogAccept ? promptText ?? defaultText ?? "" : nil)
+    let yes = dialogAccept && Tab.same(f, dialogFrame) == true
+    event("dialog prompt -> \(yes ? "accepted" : "dismissed")", "dialog prompt: \(clean(p))")
+    completionHandler(yes ? promptText ?? defaultText ?? "" : nil)
   }
   func webView(_ w: WKWebView, runOpenPanelWith p: WKOpenPanelParameters, initiatedByFrame f: WKFrameInfo,
                completionHandler: @escaping @MainActor ([URL]?) -> Void) {
@@ -601,10 +646,12 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
       event(Tab.all.values.contains { $0.pendingUpload != nil } ? other : "file chooser dismissed; use an upload step")
       return completionHandler(nil)
     }
+    uploadBlocked = false
     Task {
       // The asking frame must hold the ref's own document. The token is exact, so origins need no comparing.
       let holds = try? await raw("return __wisp.where(t)", ["t": doc], f, Tab.world, 1) as? [Int]
       guard holds != nil, let files = pendingUpload?.files, pendingUpload?.doc == doc else {
+        uploadBlocked = true
         event(other)
         return completionHandler(nil)
       }
@@ -655,7 +702,7 @@ struct Doc { let id: Int; let token: String; var path: [Int]; let frame: WKFrame
     window.contentView = web
     web.frame = NSRect(origin: .zero, size: Tab.size)
     v.orderOut(nil)
-    if closeWanted { Task { await close() } }
+    if closeWanted { closeForPage() }
     NSApp.hide(nil)
     DispatchQueue.main.async { MainActor.assumeIsolated { if !Tab.all.values.contains(where: \.shown) { NSApp.setActivationPolicy(.prohibited) } } }
   }

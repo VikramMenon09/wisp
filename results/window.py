@@ -18,7 +18,7 @@ w=Wisp()
 try:
     t=w.call('open',url=f'http://127.0.0.1:{srv.server_port}/').tab
     print('show:',w.call('window',tab=t,show=True).head,flush=True); start=time.time()
-    tries={'read':{},'screenshot':{},'js':{'code':'return 1'},'console':{},'wait':{'ms':1},'act':{'steps':[{'do':'press','key':'a'}]},'open':{'url':'about:blank'},'download':{'url':f'http://127.0.0.1:{srv.server_port}/x'}}
+    tries={'read':{},'screenshot':{},'js':{'code':'return 1'},'console':{},'wait':{'ms':1},'act':{'steps':[{'do':'press','key':'a'}]},'open':{'url':f'http://127.0.0.1:{srv.server_port}/'},'download':{'url':f'http://127.0.0.1:{srv.server_port}/x'}}
     def refused(): return {k:(lambda r:r.is_error and 'is shown to the user' in r.text)(w.call(k,tab=t,**a)) for k,a in tries.items()}
     a=refused(); r=w.call('tabs',close=t); a['close']=r.is_error and 'is shown to the user' in r.text
     print('refused while shown:',a,flush=True)
@@ -27,7 +27,7 @@ try:
     if by=='timeout': w.call('window',tab=t,show=False)
     print(f'closed by {by} after {time.time()-start:.0f}s',flush=True)
     print('answers:',w.call('js',tab=t,code="const q=s=>document.querySelector(s);return {nameTyped:!!q('#u').value,passwordTyped:q('#p').value.length>0,menu:q('#c').value,pasted:q('#v').value.trim()==='banana',titleOk:(q('input[name=t]:checked')||{}).value||'not answered',size:innerWidth+'x'+innerHeight}").block,flush=True)
-    body=w.call('read',tab=t).block; line=next((l for l in body.split('\n') if 'password' in l.lower() and 'textbox' in l),'?')
+    body=w.call('read',tab=t).block; line=next((l for l in body.split('\n') if '] password' in l),'?')
     print('password in read:','hidden' if '(filled)' in line and '=' not in line else 'CHECK THIS (empty or not masked)',flush=True)
     print('usable afterwards:',not w.call('screenshot',tab=t).is_error,flush=True)
 finally: w.close()

@@ -1,5 +1,7 @@
 """SPEC.md section 9: a download saves what was asked for (amendments 2 and 4)."""
 import os
+import signal
+import time
 import unittest
 
 from fixtures import FILE_BYTES, ZIP_BYTES
@@ -133,6 +135,20 @@ class DownloadRoundTwoTest(WispCase):
         result = self.download(tab, ref=self.ref(tab, "button", "Popup"))
         self.assertOnly(result, ZIP_BYTES)
         self.assertFrom(result, self.url("/zip"))
+
+    def test_time_in_which_wisp_itself_was_stopped_does_not_count(self):
+        """macOS can block Wisp for over 5 s while WebKit opens a popup. The download that then arrives is still accepted."""
+        tab = self.open("/click-downloads")
+        ref = self.ref(tab, "button", "Redirect")
+        seen = len(self.fx.requests("/trusted.pdf"))
+        pending = self.wisp.start("download", tab=tab, ref=ref, timeout=20)
+        self.poll(lambda: len(self.fx.requests("/trusted.pdf")) > seen, "the click to reach the server")
+        self.wisp.proc.send_signal(signal.SIGSTOP)  # our own child
+        try:
+            time.sleep(5.5)
+        finally:
+            self.wisp.proc.send_signal(signal.SIGCONT)
+        self.assertOnly(pending.result(), b"REAL")
 
     def test_redirected_downloads_report_the_final_url(self):
         tab = self.open("/click-downloads")

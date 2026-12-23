@@ -76,7 +76,7 @@ func block(_ lines: [String]) -> [String] {
 private func text(_ lines: [String]) -> [[String: Any]] { [["type": "text", "text": lines.joined(separator: "\n")]] }
 
 private var sessions = [String: WKWebsiteDataStore]()
-private var profiles = [String: WKWebsiteDataStore]()
+var profiles = [String: WKWebsiteDataStore]()
 private var throttled: Bool?
 
 @MainActor private func tab(_ id: String) throws -> Tab {
@@ -111,7 +111,7 @@ private func seconds(_ a: [String: Any], _ def: Double) -> Double { (a["timeout"
   case "js": return try await jsTool(a)
   case "wait": return try await waitTool(a)
   case "tabs": return try await tabsTool(a)
-  case "console": return try consoleTool(a)
+  case "console": return try await consoleTool(a)
   case "download": return try await downloadTool(a)
   default: return try await windowTool(a)
   }
@@ -143,12 +143,12 @@ private func seconds(_ a: [String: Any], _ def: Double) -> Double { (a["timeout"
       let n = try? await t.eval("return await new Promise(r=>{let n=0;const f=()=>{n++;requestAnimationFrame(f)};requestAnimationFrame(f);setTimeout(()=>r(n),200)})", deadline: 1)
       throttled = (n as? Int ?? 0) < 3
     }
+    let title = await t.title()
     try t.notShown()
     let events = t.takeEvents()
     var head = [t.stateLine] + events.lines
     if t.mime == "application/pdf" { head.append("note: read cannot see PDF text; use screenshot or download") }
     if throttled == true { head.append("note: page rendering is throttled; screenshots and animations may be stale") }
-    let title = clean(t.web.title ?? "", 300)
     return text(head + block((title.isEmpty ? [] : ["title: \(title)"]) + events.page))
   }
 
@@ -187,7 +187,7 @@ private func seconds(_ a: [String: Any], _ def: Double) -> Double { (a["timeout"
       return out
     }
   } catch {
-    await t.close()
+    try? await t.close()
     throw error
   }
 }
@@ -198,14 +198,22 @@ private func seconds(_ a: [String: Any], _ def: Double) -> Double { (a["timeout"
   await t.refreshDocs()
   try t.notShown()
   let docs = [main] + t.docs.filter { !$0.path.isEmpty }
-  let jobs = docs.map { d in
-    Task { @MainActor in
-      (try? await t.eval("return __wisp.outline(t,d)", ["t": d.token, "d": d.id], frame: d.frame)) as? [String: Any]
+  var results = [Int: [String: Any]](), room = 1_000_000  // characters, for all frames together
+  // The main frame first, then a few at a time, so that a page with many big frames cannot send them all.
+  for start in [0] + Array(stride(from: 1, to: docs.count, by: 8)) where room > 0 {
+    let some = docs[start..<(start == 0 ? 1 : min(start + 8, docs.count))]
+    let jobs = some.map { d in
+      Task { @MainActor [room] in
+        (try? await t.eval("return __wisp.outline(t,d,room)", ["t": d.token, "d": d.id, "room": room], frame: d.frame)) as? [String: Any]
+      }
     }
+    for (d, job) in zip(some, jobs) {
+      guard let r = await job.value, let items = r["items"] as? [Any] else { continue }
+      results[d.id] = r
+      room -= items.reduce(0) { $0 + (($1 as? String)?.utf16.count ?? 0) + 1 }
+    }
+    try t.healthy()
   }
-  var results = [Int: [String: Any]]()
-  for (d, job) in zip(docs, jobs) { if let r = await job.value, r["items"] != nil { results[d.id] = r } }
-  try t.healthy()
   if results[main.id] == nil {
     // A navigation between the two calls looks the same, so ask once more.
     guard retry else { throw WispError("this page could not be read; use screenshot or js") }
@@ -229,7 +237,7 @@ private func seconds(_ a: [String: Any], _ def: Double) -> Double { (a["timeout"
   func frame(_ d: Doc, _ note: String) {
     if results[d.id] == nil {
       used.insert(d.id)
-      lines.append("--- frame \(d.id) could not be read ---")
+      lines.append(room > 0 ? "--- frame \(d.id) could not be read ---" : "(truncated: page too large)")
       return
     }
     lines.append("--- frame \(d.id) \(printable(results[d.id]?["url"] as? String ?? ""))\(note) ---")
@@ -238,6 +246,10 @@ private func seconds(_ a: [String: Any], _ def: Double) -> Double { (a["timeout"
   }
   emit(main)
   for d in docs where d.path.contains(-1) && !used.contains(d.id) && results[d.id] != nil { frame(d, " (unplaced)") }
+  var total = 0
+  if let end = lines.firstIndex(where: { total += $0.utf16.count + 1; return total > 1_000_000 }) {
+    lines = lines[..<end] + ["(truncated: page too large)"]
+  }
   return lines
 }
 
@@ -249,8 +261,9 @@ private func seconds(_ a: [String: Any], _ def: Double) -> Double { (a["timeout"
   let offset = (a["offset"] as? NSNumber)?.intValue ?? 1
   let max = (a["max_chars"] as? NSNumber)?.intValue ?? 12000
   let body = try await outline(t)
+  let title = await t.title()
   try t.notShown()
-  let lines = ["title: \(clean(t.web.title ?? "", 300))"] + body
+  let lines = ["title: \(title)"] + body
   if offset > lines.count { throw WispError("offset \(offset) is past the end (\(lines.count) lines)") }
   var end = offset - 1, used = 0
   while end < lines.count {
@@ -275,12 +288,15 @@ private func seconds(_ a: [String: Any], _ def: Double) -> Double { (a["timeout"
     defer { t.dialogAccept = false; t.promptText = nil }
     let before = (url: t.committedURL, doc: t.docs.first { $0.path.isEmpty }?.token)
     var results = [String](), done = 0, failure: String?
+    defer { t.dialogFrame = nil }
     for (i, s) in steps.enumerated() {
       try Task.checkCancellation()
       let seq = t.navSeq
       do {
         try t.notShown()
         try t.healthy()
+        let named = (s["ref"] as? String).map { r in t.docs.first { r.hasPrefix("\($0.id).") } } ?? t.docs.first { $0.path.isEmpty }
+        t.dialogFrame = named?.frame
         if let line = try await t.step(s) { results.append("\(i + 1): \(line)") }
         try await pause(0.05)
         try await t.settle(since: seq)
@@ -359,33 +375,27 @@ private func png(_ image: CGImage, width: Int) -> (Data, Int, Int)? {
     token = d.token
   }
   // The pending timer keeps the caller's promise reachable: WebKit fails the call early if it is garbage collected.
-  let body = "const __wp = (async()=>{\n\(a["code"] as! String)\n})(); const __wk = setTimeout(() => __wp, \(Int(timeout + 1) * 1000)); "
+  let body = (token == nil ? "" : "if (!(window.__wispIs && window.__wispIs(__wt))) return false; ") + "const __wp = (async()=>{\n\(a["code"] as! String)\n})(); const __wk = setTimeout(() => __wp, \(Int(timeout + 1) * 1000)); "
     + "try { const __wr = await __wp; return (__wr===undefined ? \"undefined\" : JSON.stringify(__wr) ?? \"undefined\").slice(0, 20001) } finally { clearTimeout(__wk) }"
   let began = Date()
   let late = WispError("timed out after \(Int(timeout))s")
-  if let token {
-    // A WKFrameInfo names a frame, which may hold another document by now.
-    let holds: Any
-    do { holds = try await t.eval("return __wisp.where(t)", ["t": token], frame: frame, deadline: timeout) }
-    catch is EvalTimeout { throw late }
-    catch { try t.healthy(); throw noFrame }
-    guard holds is [Any] else { throw noFrame }
-  }
   let value: Any
-  do { value = try await t.eval(body, frame: frame, world: .page, deadline: timeout) }
+  do { value = try await t.eval(body, token.map { ["__wt": $0] } ?? [:], frame: frame, world: .page, deadline: timeout) }
   catch is EvalTimeout { throw late }
   catch {
     let e = error as NSError
     if e.code == WKError.javaScriptInvalidFrameTarget.rawValue && number != nil { throw noFrame }
     try t.healthy()
-    let message = e.userInfo["WKJavaScriptExceptionMessage"] as? String ?? e.localizedDescription
+    let message = cut(e.userInfo["WKJavaScriptExceptionMessage"] as? String ?? e.localizedDescription, 4000)  // the page can make it huge
     // A page that replaced setTimeout can still let the promise be collected.
-    if "\(message) \(e.localizedDescription)".contains("no longer reachable") {
+    if "\(message) \(cut(e.localizedDescription, 4000))".contains("no longer reachable") {
       try await pause(max(0, timeout - Date().timeIntervalSince(began)))
       throw late
     }
     throw WispError("JavaScript exception", page: clean(message))
   }
+  // A WKFrameInfo names a frame, which may hold another document by now.
+  if token != nil && value is NSNumber { throw noFrame }
   var s = value as? String ?? "undefined"
   if s.utf16.count > 20000 { s = cut(s, 20000) + "…(cut)" }
   try t.notShown()
@@ -453,7 +463,7 @@ private func png(_ image: CGImage, width: Int) -> (Data, Int, Int)? {
     let t = try tab(id)
     try t.notShown()
     if t.hung { _ = await t.killProcess(); try t.notShown() }
-    await t.close()
+    try await t.close()
     return text(["closed \(id)"])
   }
   let all = Tab.all.values.sorted { Int($0.id.dropFirst())! < Int($1.id.dropFirst())! }
@@ -471,13 +481,15 @@ private func png(_ image: CGImage, width: Int) -> (Data, Int, Int)? {
   return text(lines + block(titles))
 }
 
-@MainActor private func consoleTool(_ a: [String: Any]) throws -> [[String: Any]] {
+@MainActor private func consoleTool(_ a: [String: Any]) async throws -> [[String: Any]] {
   let t = try tab(a["tab"] as! String)
+  try t.notShown()
+  if !t.crashed && !t.hung { await t.spill() }
   try t.notShown()
   let messages = t.console, dropped = t.dropped
   t.console = []
   t.dropped = 0
-  return text(["messages=\(messages.count) dropped=\(dropped)"] + block(messages))
+  return text(["messages=\(messages.count) dropped=\(dropped)"] + block(messages.map { "[\($0[0])] \(clean($0[1]))" }))
 }
 
 @MainActor private func downloadTool(_ a: [String: Any]) async throws -> [[String: Any]] {
@@ -513,15 +525,21 @@ private func png(_ image: CGImage, width: Int) -> (Data, Int, Int)? {
       } else {
         let target = try await t.target(r, "download")
         try await t.click(r, "download", target.point) {
-          if let own = r.doc.path.isEmpty ? t.id : Tab.key(r.doc.frame) { job.starters = [own] }
+          // Another document may have arrived since the check.
+          let name = { (d: Doc) in d.path.isEmpty ? t.id : Tab.key(d.frame) }
+          if let own = name(r.doc), t.docs.last(where: { name($0) == own })?.id == r.doc.id { job.starters = [own] }
         }
       }
     }
+    // Time with no download yet. macOS can block Wisp itself for over 5 s while WebKit opens a popup, so a long gap counts as 0.1 s.
+    var idle = 0.0, last = began
     while !job.done && job.error == nil {
       try await pause(0.02)
       try t.notShown()
-      let waited = Date().timeIntervalSince(began)
-      if job.download == nil && waited >= min(5, timeout) && url == nil && timeout > 5 {
+      let now = Date(), waited = now.timeIntervalSince(began)
+      idle += min(now.timeIntervalSince(last), 0.1)
+      last = now
+      if job.download == nil && idle >= 5 && url == nil && timeout > 5 {
         throw WispError("no download started within 5s; blob: downloads are not supported (read the data with js instead)")
       }
       if waited >= timeout { throw WispError("timed out after \(Int(timeout))s") }

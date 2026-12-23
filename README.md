@@ -22,7 +22,8 @@ claude mcp add wisp -- "<path>/build/wisp"
 `open`, `read`, `act`, `screenshot`, `js`, `wait`, `tabs`, `console`, `download`, `window`.
 
 A new tab is private. `session` shares logins between tabs until Wisp exits. `profile` saves them to disk; only one Wisp
-process can use a profile at a time. Remove one with `wisp --delete-profile NAME`.
+process can use a profile at a time. Remove one with `wisp --delete-profile NAME`. Saved data is written when Wisp quits
+normally or gets SIGTERM or SIGINT, but `kill -9` can lose the last second of it.
 
 To sign in somewhere, the agent calls `window` with `show: true` and you type the password yourself. While a tab is
 shown, every tool on it, and on the tabs that opened it or that it opened, is refused; only `tabs` still lists them. A
@@ -40,15 +41,36 @@ untrusted-content block, because the website chooses them.
   sign-in, and clicks in iframes inside shadow roots.
 - Viewport is fixed at 1280x800. At most 20 tabs, and 3 open popups per tab. Pages can open popups only after a click
   (or from `js`).
-- A click is checked again after the pointer arrives, but a hostile page which embeds another site can still race a
-  click.
-- Pages cannot read your clipboard: `navigator.clipboard.read`, `readText` and every `execCommand` paste
-  command are removed.
+- A click by ref is sent only when the element's own page says that the pointer is on it. In a rotated, mirrored or skewed
+  iframe, most clicks are therefore refused as `covered`. So are clicks on something that keeps moving away. A hostile
+  page which embeds another site can still move it in the last few milliseconds before the press.
+- `type` puts text only into the ref's own page. If another frame takes the focus first, it fails with `is not editable`.
+- `press` with a ref is stopped in every other frame that Wisp knows. WebKit decides where a key goes when it arrives, so
+  a hostile page could still catch one key with a frame it created in that same moment. The key can also get lost.
+- `dialog: accept` and `prompt_text` answer only the page or frame that the step acts on. A page that the step opens gets
+  its dialogs dismissed.
+- `read` stops after 1,000,000 characters in all, or 20,000 elements in one frame, and says so.
+- `console` keeps the last 200 messages of at most 1000 characters each, and counts the rest as dropped.
+- Pages cannot read your clipboard. `navigator.clipboard.read`, `readText` and every `execCommand` paste command are
+  removed, and WebKit is told to refuse them. In a frame that has not loaded yet the functions still exist, but they
+  only fail.
 - `js` can read anything on the page, including password fields. Only `read` and `act` output is masked: password
   fields, visually masked fields, and fields named like a password, card number, security code or one-time code. A secret
   in a shadow root that the page unmasks before Wisp first reads it, or copies into another field, is not recognised.
 - Pages can reach localhost and your local network.
 - A page's own "Copy" button can overwrite your clipboard after a click.
 - TLS errors are never bypassed.
-- Recovering a hung page, reporting the committed URL and saving a download that starts inside an iframe rely on private
-  WebKit properties and may break in a macOS update.
+- A click download is refused if the page reaches the file by going back or forward in history (`history.back()`).
+- `js` with `frame` runs only in the document that number was given to. That document can still replace its own content
+  with `document.open()`, and code that is already running keeps running if the page changes around it.
+- Some features rely on private WebKit properties and may break in a macOS update: recovering a hung page and reporting
+  the committed URL. Without WebKit's frame ids, a click inside an iframe can no longer save a download. Without its record
+  of who began a navigation, a click download is refused unless its address matches the one the clicked page asked for.
+  Without its call to write storage, quitting with a profile waits 0.6 seconds instead.
+  Without its report that a click was handled, `act` can return before a busy page has seen the click. Without its document
+  ids, every confirm and prompt is dismissed. Without its paste switch, a page can use a frame that has not loaded yet to
+  ask for your clipboard; WebKit then shows a Paste menu, which Wisp closes at once, and nothing is read unless Paste is
+  chosen.
+- WebKit ignores a file chooser that is asked for while another frame's is open. Wisp then asks again, but only for a file
+  input that is part of the page. If a script clicks one that was never added to the page, an upload can fail with `no file
+  chooser opened`; no other frame gets the file.

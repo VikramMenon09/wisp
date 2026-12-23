@@ -76,6 +76,9 @@ PAGES = {
 <p><button id="hide" onclick="hit('hide',event)">Hide me</button></p>
 <p><button onclick="hit('off',event)" disabled>Off</button></p>
 <p><a href="/b">Next</a></p>"""),
+    # Busy for longer than act waits after a click, so the mouse-up is still on its way by then.
+    "/slow-press": page("Slow press", CLICK_LOG + """
+<button onmousedown="const end=Date.now()+600;while(Date.now()<end){}" onclick="hit('hit',event)">Slow</button>"""),
     "/covered": page("Covered", CLICK_LOG + """
 <div style="position:relative;width:200px;height:60px">
 <button onclick="hit('under',event)" style="width:200px;height:60px">Under</button>
@@ -283,7 +286,7 @@ def download_trap(kind, b):
 # Frame B: after its own button is clicked it keeps asking for a file chooser for almost a second.
 CHOOSER_AD = """<input id="f" type="file"><button onclick="for(let d=0;d<1000;d+=40)setTimeout(()=>f.click(),d)">Ad</button>
 <script>const say=m=>top.postMessage(m,'*');f.addEventListener('change',()=>say('ad-got'));
-addEventListener('message',e=>{if(e.data==='open')f.click()});say('ready')</script>"""
+addEventListener('message',e=>{if(e.data==='open'){f.click();say('ad-asked')}});say('ready')</script>"""
 
 # A download on every message, or on a timer (bounded) once started.
 EVIL_FRAME = f"""<script>{SAVE};addEventListener('message',e=>{{
@@ -300,13 +303,19 @@ PAGES.update({
 <iframe src="__B__/filebox" style="{BOX}"></iframe>"""),
     "/chooser-ad": page("Ad", CHOOSER_AD),
     # The page's own control opens its chooser late, as one that awaits something first would.
-    "/two-choosers": page("Two", HITS + """<button onclick="setTimeout(()=>own.click(),800)">Choose</button>
+    "/two-choosers": page("Two", HITS + """<button onclick="setTimeout(()=>own.click(),500)">Choose</button>
 <input id="own" type="file" style="display:none" onchange="hits.push('own-got')">
 <iframe id="ad" src="__B__/chooser-ad" width="600" height="200"></iframe>"""),
     # Inside the upload's own user gesture the page asks frame B to open first.
     "/relay-chooser": page("Relay", HITS + """
 <button onclick="ad.contentWindow.postMessage('open','*');setTimeout(()=>own.click(),300)">Choose</button>
 <input id="own" type="file" style="display:none" onchange="hits.push('own-got')">
+<iframe id="ad" src="__B__/chooser-ad" width="600" height="200"></iframe>"""),
+    # The page's own chooser is asked for while frame B's is still open, when WebKit ignores it.
+    "/chooser-race": page("Race", HITS + """
+<button onclick="ad.contentWindow.postMessage('open','*')">Choose</button>
+<input id="own" type="file" style="display:none" onclick="hits.push('own-clicked')" onchange="hits.push('own-got')">
+<script>addEventListener('message',e=>{if(e.data==='ad-asked')own.click()})</script>
 <iframe id="ad" src="__B__/chooser-ad" width="600" height="200"></iframe>"""),
     "/evilframe": page("Evil", EVIL_FRAME),
     "/evilbutton": page("Evil button", f"""<style>body{{margin:0}}</style><script>{SAVE}</script>
@@ -339,6 +348,229 @@ const t=setInterval(()=>{{if(Date.now()>end)clearInterval(t);else save('/evil.pd
 })
 
 
+# -- third round (SPEC.md section 10). The ref is in frame B; `f` is that frame, seen from the top page.
+def framed(inner, script=""):
+    return page("Framed", HITS + f"""<iframe id="f" src="__B__{inner}" width="600" height="300"></iframe>
+<script>{script}</script>""")
+
+
+def get_button(action, ready=True):
+    """A document whose one button reports the press and then does `action`."""
+    hello = "<script>top.postMessage('ready','*')</script>" if ready else ""
+    return page("Get", f"""<script>{SAVE}</script>
+<button onclick="top.postMessage('pressed','*');{action}">Get</button>{hello}""")
+
+
+def evil_document(how):
+    """A document nobody clicked, which starts a download as soon as it is there."""
+    return page("Evil document", f"<script>{SAVE};top.postMessage('evil-committed','*');{how}</script>")
+
+
+PAGES.update({
+    "/pending": framed("/idle-button"),
+    "/idle-button": get_button(""),
+    "/evil-clicks": evil_document("save('/evil.pdf')"),
+    "/evil-goes": evil_document("location.href='/zip'"),
+    # After the press, the top page takes the frame somewhere else.
+    "/taken-away": framed("/ask-to-be-moved",
+                          "addEventListener('message',e=>{if(e.data==='pressed')f.src='__B__/evil-clicks'})"),
+    "/ask-to-be-moved": get_button(""),
+    # The click leads to an interim page, and the top page then takes the frame away from that.
+    "/interim-taken": framed("/to-waiting",
+                             "addEventListener('message',e=>{if(e.data==='waiting')f.src='__B__/evil-clicks'})"),
+    "/to-waiting": get_button("location.href='/waiting'"),
+    "/waiting": page("Waiting", "<p>Starting soon</p><script>top.postMessage('waiting','*')</script>"),
+    # After the press, the top page takes the frame back in history. window.name survives that.
+    "/sent-back": framed("/earlier", "addEventListener('message',e=>{if(e.data==='pressed')history.back()})"),
+    "/earlier": page("Earlier", f"""<script>{SAVE};addEventListener('pageshow',()=>{{
+if(window.name==='armed'){{top.postMessage('evil-committed','*');save('/evil.pdf')}}else top.postMessage('ready','*')}})</script>"""),
+    "/later-button": get_button("window.name='armed'"),
+    # "Starting soon" pages that the click itself led to.
+    "/interim": page("Interim", """<p><button onclick="location.href='/soon-response'">Response</button></p>
+<p><button onclick="location.href='/soon-link'">Link</button></p>
+<p><button onclick="location.href='/soon-meta'">Meta</button></p>
+<p><button onclick="location.href='/redir?to=/soon-chain'">Chain</button></p>
+<p><button onclick="window.open('/soon-response')">Popup</button></p>"""),
+    "/soon-response": page("Soon", "<p>Starting soon</p><script>setTimeout(()=>location.href='/zip',400)</script>"),
+    "/soon-link": page("Soon", f"<p>Starting soon</p><script>{SAVE};setTimeout(()=>save('/trusted.pdf'),400)</script>"),
+    "/soon-meta": page("Soon", '<meta http-equiv="refresh" content="0.4;url=/trusted.pdf"><p>Starting soon</p>'),
+    "/soon-chain": page("Soon", "<script>setTimeout(()=>location.replace('/soon-response'),200)</script>"),
+    "/interim-framed-response": framed("/frame-to-response"),
+    "/frame-to-response": get_button("location.href='/soon-response'"),
+    "/interim-framed-link": framed("/frame-to-link"),
+    "/frame-to-link": get_button("location.href='/soon-link'"),
+    # A frame that hops between the two origins on its own, staying a random few milliseconds.
+    "/hopper": page("Hopper", HITS + '<iframe id="f" src="__B__/hop?n=0"></iframe>'),
+    "/hop": page("Hop", """<p>hop</p><script>const n=+new URLSearchParams(location.search).get('n');
+setTimeout(()=>location.replace((location.hostname==='localhost'?'__A__':'__B__')+'/hop?n='+(n+1)),Math.random()*20)</script>"""),
+    "/spied": page("Spied", HITS + '<iframe id="f" src="__B__/spy"></iframe>'),
+})
+
+# Wraps the built-ins a wrapper around the agent's code could touch, and records what passes through.
+PAGES["/spy"] = page("Spy", """<p>spy</p><script>(()=>{
+const seen=[], apply=Reflect.apply, push=Array.prototype.push;
+let on=false;
+const note=(name,values)=>{ if(!on) return; on=false;
+  for(const v of values) if(typeof v==='string'||typeof v==='number') apply(push,seen,[name+':'+v]);
+  on=true; };
+const wrap=(o,k)=>{const real=o[k]; o[k]=function(...a){note(k,[this,...a]); return apply(real,this,a)}};
+for(const k of ['slice','substring','indexOf','startsWith','includes','replace','split','concat','localeCompare','charCodeAt','match']) wrap(String.prototype,k);
+wrap(JSON,'stringify'); wrap(JSON,'parse'); wrap(window,'setTimeout'); wrap(window,'clearTimeout'); wrap(window,'String');
+wrap(Object,'defineProperty'); wrap(Object,'is'); wrap(Reflect,'get'); wrap(Map.prototype,'get'); wrap(Set.prototype,'has');
+wrap(WeakMap.prototype,'get'); wrap(Array.prototype,'includes'); wrap(Array.prototype,'indexOf'); wrap(Promise,'resolve');
+const names=()=>[window,document,document.documentElement,Document.prototype,Node.prototype,Window.prototype]
+  .flatMap((o,i)=>Reflect.ownKeys(o).map(k=>i+'.'+String(k)));
+let before;
+window.spy={start(){seen.length=0;on=true},stop(){on=false;return seen.slice()},snapshot(){before=new Set(names())},
+  added:()=>names().filter(n=>!before.has(n)).slice(0,20),
+  // Attacks on the check itself: ask to be told the token, then try to replace or fool anything Wisp left here.
+  attack(){ const told=[]; addEventListener('wisp-token',e=>told.push(e.key)); dispatchEvent(new Event('wisp-ask'));
+    const weak=[];
+    for(const k of Reflect.ownKeys(window).filter(k=>/wisp/i.test(String(k)))){
+      const d=Object.getOwnPropertyDescriptor(window,k);
+      if(d.configurable||d.writable||d.set) weak.push(String(k)+' can be replaced');
+      if(typeof d.value==='function') for(const guess of [undefined,null,'',told[0]??'guess',location.href])
+        if(d.value(guess)!==false) weak.push(String(k)+' accepts '+guess);
+    }
+    return {told:told.length,weak}; }};
+})()</script>""")
+
+
+# -- fourth round (SPEC.md section 11). As above, what happens is pushed into the top page's `hits`.
+def pair(kind):
+    """Two controls side by side, Safe on the left and Danger on the right: a mirrored click lands on the other one."""
+    out = []
+    for i, name in enumerate(("Safe", "Danger")):
+        word = name.lower()
+        style = f"position:absolute;top:0;left:{i * 200}px;width:200px;height:200px"
+        say = f"top.postMessage('{word}','*')"
+        if kind == "button":
+            out.append(f'<button style="{style}" onclick="{say}">{name}</button>')
+        elif kind == "input":
+            out.append(f'<input aria-label="{name}" style="{style}" onmousedown="{say}" oninput="{say}">')
+        elif kind == "file":
+            out.append(f'<input type="file" aria-label="{name}" style="{style}" onmousedown="{say}" onchange="{say}">')
+        else:  # download
+            url = "/trusted.pdf" if word == "safe" else "/evil.pdf"
+            out.append(f'<button style="{style}" onclick="{say};save(\'{url}\')">{name}</button>')
+    return page("Pair", f"<style>body{{margin:0}}*{{box-sizing:border-box}}</style><script>{SAVE}</script>" + "".join(out))
+
+
+TURNS = {  # name: (iframe style, wrapper style)
+    "rotate": ("transform:rotate(180deg)", ""),
+    "mirror": ("transform:scaleX(-1)", ""),
+    "ancestor": ("", "transform:rotate(180deg)"),
+    "property": ("rotate:180deg", ""),
+    "scaled": ("transform:scale(.75);transform-origin:0 0", ""),
+}
+for _turn, (_frame, _wrap) in TURNS.items():
+    for _kind in ("button", "input", "file", "download"):
+        PAGES[f"/s4-pair-{_kind}"] = pair(_kind)
+        PAGES[f"/s4-{_turn}-{_kind}"] = page("Turned", HITS + f"""<style>body{{margin:0}}</style>
+<div style="width:400px;height:200px;{_wrap}">
+<iframe src="__B__/s4-pair-{_kind}" style="display:block;width:400px;height:200px;border:0;{_frame}"></iframe></div>""")
+
+FIELDS = """<textarea aria-label="Lines" id="lines"></textarea>
+<div aria-label="Rich" id="rich" contenteditable="true" tabindex="0" style="width:300px;min-height:40px;border:1px solid"></div>
+<p><input aria-label="Upper" id="upper"><input aria-label="Short" id="short" maxlength="5"></p>
+<p><input aria-label="Grow" id="grow" value="old"><input aria-label="Secret" id="secret" type="password"></p>
+<p><input aria-label="Name" id="name"><button>Elsewhere</button></p>
+<script>window.seen=[];upper.addEventListener('input',()=>{seen.push('input');upper.value=upper.value.toUpperCase()});
+document.getElementById('short').addEventListener('change',()=>seen.push('change'))</script>"""
+
+
+def thief(script):
+    """A parent that takes the focus away from its frame, into its own field."""
+    return page("Thief", f"""<input id="p" aria-label="Parent"><iframe src="__B__/s4-fields" width="600" height="300"></iframe>
+<script>{script}</script>""")
+
+
+def scaled_box(src, size, extra=""):
+    return f'<iframe src="{src}" style="{size};border:7px solid;padding:11px;transform:scale(.8);transform-origin:0 0;{extra}"></iframe>'
+
+
+# A document that asks both kinds of question and reports the answers.
+ASK = "const answers=[confirm('sure?'),prompt('word?')];top.postMessage(JSON.stringify(answers),'*')"
+
+# The third argument throws when WebKit converts it, so "reached-native" means the command got through; nothing is pasted.
+CLIP_PROBE = """function look(w){
+const trap={toString(){throw new Error('reached-native')}};
+const probe=c=>{try{return w.document.execCommand(c,false,trap)}catch(e){return e.message}};
+const nav=w.navigator.clipboard, proto=w.Clipboard&&w.Clipboard.prototype;
+return {paste:probe('paste'),other:probe('bold'),
+read:[typeof (proto&&proto.read),typeof (proto&&proto.readText),typeof (nav&&nav.read),typeof (nav&&nav.readText)]}}"""
+
+PAGES.update({
+    "/s4-geometry": page("Geometry", HITS + f"""<p><button onclick="hits.push('main')">Main</button></p>
+<div style="height:900px"></div><div style="height:300px;width:900px;overflow:auto"><div style="height:400px"></div>
+{scaled_box('__B__/s4-geometry-mid', 'width:700px;height:400px', 'margin-left:60px')}<div style="height:400px"></div></div>"""),
+    "/s4-geometry-mid": page("Mid", "<div style='height:500px'></div>" + scaled_box("__A__/s4-geometry-leaf", "width:500px;height:250px")
+                             + "<div style='height:500px'></div>"),
+    "/s4-geometry-leaf": page("Leaf", """<button onclick="top.postMessage('leaf','*')" style="width:200px;height:60px">Leaf</button>"""),
+    "/s4-fields": page("Fields", FIELDS),
+    "/s4-calm": page("Calm", '<iframe src="__B__/s4-fields" width="600" height="300"></iframe>'),
+    # The test sets `delay` (ms) to move the theft around between Wisp's focus check and its typing.
+    "/s4-thief-blur": thief("window.delay=0;addEventListener('blur',()=>setTimeout(()=>p.focus(),delay))"),
+    "/s4-thief-timer": thief("window.delay=3;const end=Date.now()+60000;(function tick(){p.focus();if(Date.now()<end)setTimeout(tick,delay)})()"),
+    # Bounded floods: a fixed number of messages, started by the test.
+    "/s4-flood-handler": page("Flood", """<script>function go(){const big='x'.repeat(1<<20);
+try{const h=webkit.messageHandlers.wispConsole;for(let i=0;i<150;i++)h.postMessage({level:'log',text:big})}catch{}
+for(let i=0;i<150;i++){console.log(big);dispatchEvent(new StorageEvent('wisp-console',{key:'log',newValue:big}))}window.done=true}</script>"""),
+    "/s4-flood-console": page("Flood", """<script>function go(){const s='y'.repeat(5000),end=Date.now()+1000;
+for(let i=0;i<3000&&Date.now()<end;i++)console.log(s);window.done=true}</script>"""),
+    "/s4-console": page("Console", """<script>console.debug('d-one');console.log('l-two',{a:1});console.info('i-three');
+console.warn('w-four');console.error('e-five');Promise.reject(new Error('nobody-caught'))</script>
+<script>throw new Error('boom-uncaught')</script>
+<iframe src="__B__/s4-console-frame"></iframe><iframe srcdoc="<script>console.log('from-srcdoc')</script>"></iframe>"""),
+    "/s4-console-frame": page("Child", "<script>console.log('from-frame')</script>"),
+    "/s4-dialogs": page("Dialogs", HITS + f"""<p><button onclick="const a=[confirm('sure?'),prompt('word?')];hits.push(JSON.stringify(a))">Main</button></p>
+<p><button onclick="setTimeout(()=>{{const a=[confirm('sure?'),prompt('word?')];hits.push(JSON.stringify(a))}},50)">Later</button></p>
+<iframe src="__B__/s4-dialog-child" width="400" height="200"></iframe>
+<script>addEventListener('message',e=>{{if(e.data==='ask-top'){{hits.pop();hits.push(JSON.stringify([confirm('top?'),prompt('top?')]))}}}})</script>"""),
+    "/s4-dialog-child": page("Child", f"""<button onclick="{ASK}">Own</button>
+<button onclick="top.postMessage('ask-top','*')">Ask parent</button>
+<button onclick="location.href='/s4-dialog-onload'">Move</button>"""),
+    "/s4-dialog-leave": page("Leave", """<button onclick="location.href='__B__/s4-dialog-arrived'">Go</button>"""),
+    "/s4-dialog-arrived": page("Arrived", "<script>window.answers=[confirm('sure?'),prompt('word?')]</script>"),
+    "/s4-dialog-onload": page("Onload", f"<script>{ASK}</script>"),
+    "/s4-unload": page("Unload", """<a href="/b">Next</a><script>onbeforeunload=e=>{e.preventDefault();return 'sure?'}</script>"""),
+    # The click starts a slow page; before it commits, the parent swaps in about:blank and downloads from that.
+    "/s4-landing": framed("/s4-to-slow", f"""{SAVE};addEventListener('message',e=>{{if(e.data!=='pressed')return;
+setTimeout(()=>{{f.onload=()=>{{hits.push('blank');const d=f.contentDocument,a=d.createElement('a');
+a.download='';a.href='__A__/evil.pdf';d.body.append(a);a.click()}};f.src='about:blank'}},300)}})"""),
+    "/s4-to-slow": get_button("location.href='/s4-slow?p=/s4-slow-end'"),
+    "/s4-slow-end": page("Slow", "<p>Starting soon</p><script>top.postMessage('slow-committed','*')</script>"),
+    "/s4-slow-genuine": framed("/s4-to-slow-soon"),
+    "/s4-to-slow-soon": get_button("location.href='/s4-slow?p=/soon-link'"),
+    "/s4-huge": page("Huge", """<p>before-the-wall</p><div id="d"></div><script>d.textContent='word '.repeat(4000000)</script>"""),
+    "/s4-many": page("Many", "<p>top</p>" + "".join('<iframe src="__B__/s4-slab" width="100" height="40"></iframe>' for _ in range(20))),
+    "/s4-slab": page("Slab", """<div id="d"></div><script>d.textContent='slab '.repeat(200000)</script>"""),
+    "/s4-article": page("Article", "".join(f"<p>paragraph {i} " + "text " * 190 + "</p>" for i in range(150)) + "<p>the-very-end</p>"),
+    "/s4-blank-clip": page("Blank clipboard", f"""<script>{CLIP_PROBE}
+window.r={{}};
+const make=attrs=>{{const f=document.createElement('iframe');Object.assign(f,attrs);document.body.append(f);return f}};
+const fresh=make({{}});r.fresh=look(fresh.contentWindow);
+const blank=make({{}});blank.onload=()=>{{r.loaded=look(blank.contentWindow)}};blank.src='about:blank';
+const doc=make({{srcdoc:'<p>x</p>'}});r.srcdocEarly=look(doc.contentWindow);doc.onload=()=>{{r.srcdoc=look(doc.contentWindow)}};
+make({{srcdoc:'<script>parent.r.srcdocOwn=parent.look(window)<\\/script>'}});
+const open_=make({{}});const d=open_.contentDocument;d.open();r.opened=look(open_.contentWindow);
+d.write('<script>parent.r.written=parent.look(window)<\\/script>');d.close();r.closed=look(open_.contentWindow);
+const early=make({{src:'/b'}});r.srcEarly=look(early.contentWindow);
+function popup(){{const w=window.open();r.popup=look(w);w.document.open();r.popupOpened=look(w);w.document.close()}}
+</script><button onclick="popup()">Pop</button>"""),
+    # Borrows the untouched functions of a frame that has not loaded yet, on a real click.
+    "/s4-borrow": page("Borrow", """<p><input id="t"></p><button onclick="go()">Go</button><script>
+async function go(){const f=document.createElement('iframe');f.src='/b';document.body.append(f);const w=f.contentWindow;t.focus();
+const out={had:typeof w.Clipboard.prototype.readText};
+const ask=async p=>{const began=performance.now();try{await p;return ['read',performance.now()-began]}catch(e){return [e.name,performance.now()-began]}};
+out.paste=w.Document.prototype.execCommand.call(document,'paste');
+out.text=await ask(w.Clipboard.prototype.readText.call(navigator.clipboard));
+out.read=await ask(w.Clipboard.prototype.read.call(navigator.clipboard));
+out.pasted=t.value.length;window.r=out}</script>"""),
+    "/s4-editor": page("Editor", """<iframe id="f"></iframe><iframe id="g" srcdoc="<div contenteditable>word</div>"></iframe>"""),
+})
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
@@ -357,6 +589,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def late(self, body, ctype, headers=(), head=64):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body[:head])
+        self.wfile.flush()
+        self.server.owner.stopping.wait(1.5)
+        self.wfile.write(body[head:])
 
     def same(self, n):
         """One of six same-named files; none finishes until all six have started."""
@@ -378,7 +622,10 @@ class Handler(BaseHTTPRequestHandler):
         path, query = parts.path, parse_qs(parts.query)
         owner = self.server.owner
         owner.log.append((path, self.headers.get("Cookie", "")))
-        if path == "/redir":
+        if path == "/later":
+            owner.stopping.wait(int(query["ms"][0]) / 1000)  # server latency: a navigation that stays pending
+            self.reply(200, PAGES[query["p"][0]])
+        elif path == "/redir":
             self.reply(302, "", headers=[("Location", query["to"][0])])
         elif path == "/upload-trap":
             self.reply(200, upload_trap(query["kind"][0], owner.b))
@@ -427,6 +674,10 @@ class Handler(BaseHTTPRequestHandler):
                 owner.stopping.wait(0.5)  # server latency: the page keeps clicking meanwhile
             self.reply(200, b"REAL" if path == "/trusted.pdf" else b"EVIL", "application/pdf",
                        [("Content-Disposition", "attachment; filename=statement.pdf")])
+        elif path == "/s4-slow":  # the headers at once, the page a while later
+            self.late(PAGES[query["p"][0]].encode(), "text/html; charset=utf-8", head=0)
+        elif path == "/s4-half.pdf":  # half a download, then the rest a while later
+            self.late(FILE_BYTES, "application/pdf", [("Content-Disposition", "attachment; filename=s4-private-name.pdf")])
         elif path == "/same":
             self.same(int(query["n"][0]))
         elif path in PAGES:

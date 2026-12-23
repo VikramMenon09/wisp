@@ -66,6 +66,12 @@ class UploadRoundTwoTest(WispCase):
         result = self.upload(tab, self.ref(tab, "button", "Choose"))
         self.assert_only_own_input_got_the_file(tab, result)
 
+    def test_chooser_asked_for_while_another_frames_is_open_still_gets_the_file(self):
+        tab = self.open_ready("/chooser-race")
+        result = self.upload(tab, self.ref(tab, "button", "Choose"))
+        self.assert_only_own_input_got_the_file(tab, result)
+        self.assertEqual(self.hits(tab).count("own-clicked"), 1, "the page saw a second click")
+
     # -- the right thing still happens
     def test_visible_input_label_hidden_input_and_frame_input(self):
         tab = self.open_ready("/upload-places")

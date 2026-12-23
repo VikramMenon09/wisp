@@ -1,7 +1,7 @@
 /// Runs in the private "wisp" world at document start in every frame. The page cannot see or call it.
 let helperJS = #"""
 (() => {
-  if (window.__wisp) return;
+  if (window.__wisp) return __wisp.listen();  // document.open() removed every listener
   const token = Array.from(crypto.getRandomValues(new Uint32Array(3)), n => n.toString(36)).join('');
   // Frame indexes can be read across origins, so the path works for any nesting.
   const where = () => {
@@ -15,7 +15,9 @@ let helperJS = #"""
   };
   const post = persisted => webkit.messageHandlers.wisp.postMessage({token, path: where(), persisted});
   post(false);
-  if (window === window.parent) addEventListener('pageshow', e => { if (e.persisted) post(true); });
+  // Hands the token to identityJS. Either script may run first, but both run before any page code.
+  const tell = () => dispatchEvent(new StorageEvent('wisp-token', {key: token, cancelable: true}));
+  if (tell()) addEventListener('wisp-ask', tell, {once: true});
 
   // A page can shadow a form's or the document's members with named elements (<input name=getAttribute>),
   // so DOM members are always looked up on the prototype.
@@ -33,13 +35,53 @@ let helperJS = #"""
     for (const e of M(root, 'querySelectorAll', 'input[type=password i]')) passwords.add(e);
   };
   watch(document);
-  addEventListener('focusin', e => { const t = e.composedPath()[0]; if (t && G(t, 'type') === 'password') passwords.add(t); }, true);
+  const entered = e => { const t = e.composedPath()[0]; if (t && G(t, 'type') === 'password') passwords.add(t); };
+  let chooser;  // the last file input clicked since the upload step's check, and that click
+  const clicked = e => { const el = e.composedPath()[0]; if (isFile(el)) chooser = {el, e}; };
+  // What the real pointer last hit in this document, and where. Leaving sends only a mouseout.
+  let pointer = null;
+  const moved = e => { if (e.isTrusted) pointer = e.type === 'mouseout' ? null : {path: e.composedPath(), x: e.clientX, y: e.clientY}; };
+  // While a press step is meant for another document, keys that arrive here are stopped.
+  let muteUntil = 0, stopped = false;
+  const keyed = e => {
+    if (!e.isTrusted || performance.now() >= muteUntil) return;
+    stopped = true;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  };
+  // The page can forge or flood the console event, so the limits are here: the last 200 lines of at most 1000
+  // characters, in at most 41 messages per half second.
+  let lines = [], dropped = 0, quick = 40, timer = 0;
+  const spill = () => {
+    if (lines.length || dropped) webkit.messageHandlers.wisp.postMessage({lines, dropped});
+    lines = []; dropped = 0;
+  };
+  const logged = e => {
+    if (!['debug','log','info','warn','error'].includes(e.key)) return;
+    lines.push([e.key, String(e.newValue).slice(0, 1000)]);
+    if (lines.length > 200) { lines.shift(); dropped++; }
+    if (quick > 0) { quick--; spill(); }
+    timer = timer || setTimeout(() => { timer = 0; quick = 40; spill(); }, 500);
+  };
+  const listen = () => {
+    addEventListener('focusin', entered, true);
+    addEventListener('click', clicked, true);
+    for (const n of ['mouseover','mousemove','mouseout']) addEventListener(n, moved, true);
+    addEventListener('keydown', keyed, true);
+    addEventListener('wisp-console', logged, true);
+    addEventListener('pagehide', left, true);
+    if (window === window.parent) addEventListener('pageshow', shown);
+  };
+  const left = e => { if (e.isTrusted) spill(); };
+  const shown = e => { if (e.persisted) post(true); };
+  listen();
   const shadowOf = e => { const r = G(e, 'shadowRoot'); if (r) watch(r); return r; };
 
   const ARIA = ['link','button','textbox','checkbox','radio','slider','tab','menuitem','option','switch','combobox','treeitem'];
   const DIRECT = ['date','time','datetime-local','month','week','color','range'];
   const SKIP = ['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','LINK','TITLE'];
-  const clean = s => String(s ?? '').replace(/[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, '')
+  // Only the outline's own text buffer, which is limited where it is filled, may be longer.
+  const clean = (s, n = 20000) => String(s ?? '').slice(0, n).replace(/[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, '')
     .replace(/[\s\u0085]+/g, ' ').replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
   const cap = (s, n) => s.length > n ? s.slice(0, n) + '…' : s;
   const q = (s, n) => '"' + cap(clean(s), n).replace(/"/g, "'") + '"';
@@ -98,7 +140,7 @@ let helperJS = #"""
     let out = '';
     for (const c of G(shadowOf(node) || node, 'childNodes')) {
       const type = G(c, 'nodeType');
-      if (type === 3) out += c.data;
+      if (type === 3) out += c.data.slice(0, 20000);
       else if (type === 1 && !SKIP.includes(G(c, 'tagName')) && !['SELECT','TEXTAREA','INPUT'].includes(G(c, 'tagName'))) {
         const d = style(c).display;
         if (d === 'none') continue;
@@ -129,6 +171,15 @@ let helperJS = #"""
     if (!n) { n = next++; ids.set(el, n); refs.set(n, new WeakRef(el)); }
     return n;
   };
+  const holds = el => {
+    if (!M(document, 'hasFocus')) return false;  // activeElement stays set when another frame takes the focus
+    if (inFrame()) return false;
+    for (let a = deepActive(); a; a = parentOf(a)) if (a === el) return true;
+    return false;
+  };
+  // A document with a focused child frame also says that it has the focus.
+  const inFrame = () => !!deepActive() && isFrame(deepActive());
+  const focus = el => ({yes: holds(el), here: M(document, 'hasFocus') && !inFrame()});
   const deepActive = () => {
     let a = G(document, 'activeElement');
     while (a && shadowOf(a) && shadowOf(a).activeElement) a = shadowOf(a).activeElement;
@@ -164,21 +215,29 @@ let helperJS = #"""
     return s;
   }
 
-  function outline(doc) {
+  // room: how many characters of outline may still be sent to Wisp.
+  function outline(doc, room) {
     const items = [];
-    let buf = '', prefix = '', count = 0, full = false;
+    let buf = '', prefix = '', count = 0, full = false, raw = room * 4;
+    const put = s => {
+      if (room < 0) return;
+      items.push(s);
+      room -= s.length + 1;
+      if (room < 0) { full = true; items.push('(truncated: page too large)'); }
+    };
     const flush = () => {
-      let t = clean(buf).replace(/^(\| ?)+|( ?\|)+$/g, '').trim();
+      let t = clean(buf, Infinity).replace(/^(\| ?)+|( ?\|)+$/g, '').trim();
       buf = '';
       if (!t) return;
       t = prefix + t; prefix = '';
-      for (let i = 0; i < t.length; i += 1000) {
+      for (let i = 0; i < t.length && room >= 0; i += 1000) {
         const part = t.slice(i, i + 1000);
         // Page text must not pass for a ref or a frame marker.
-        items.push(part.startsWith('[') || part.startsWith('---') ? '\\' + part : part);
+        put(part.startsWith('[') || part.startsWith('---') ? '\\' + part : part);
       }
     };
-    const line = s => { flush(); items.push(s); };
+    const line = s => { flush(); put(s); };
+    const stop = () => { full = true; line('(truncated: page too large)'); };
     // gone: inside a display:none subtree, where only file inputs still count.
     function walk(node, inside, gone) {
       if (full) return;
@@ -186,12 +245,16 @@ let helperJS = #"""
       if (kind === 3) {
         if (!gone && !inside && node.parentNode) {
           const p = node.parentElement || G(node.parentNode, 'host');
-          if (!p || style(p).visibility === 'visible') buf += node.data;
+          if (!p || style(p).visibility === 'visible') {
+            buf += node.data.slice(0, raw);
+            raw -= node.data.length;
+            if (raw < 0) stop();
+          }
         }
         return;
       }
       if (kind !== 1 || SKIP.includes(G(node, 'tagName'))) return;
-      if (++count > 20000) { full = true; line('(truncated: page too large)'); return; }
+      if (++count > 20000) return stop();
       const st = style(node), tag = G(node, 'tagName');
       if (isFile(node)) { line(describe(node, 'file', doc, !gone && visible(node))); return; }
       gone = gone || st.display === 'none' || st.contentVisibility === 'hidden';
@@ -229,7 +292,7 @@ let helperJS = #"""
     return {url: cap(location.href, 2000), items};
   }
 
-  const tagName = e => e ? G(e, 'tagName').toLowerCase() : 'nothing';
+  const tagName = e => e ? G(e, 'tagName').slice(0, 200).toLowerCase() : 'nothing';
   const deepHit = (x, y) => {
     let e = M(document, 'elementFromPoint', x, y);
     while (e && shadowOf(e)) {
@@ -239,6 +302,7 @@ let helperJS = #"""
     }
     return e;
   };
+  const isFrame = e => ['IFRAME','FRAME','OBJECT','EMBED'].includes(G(e, 'tagName'));
   const within = (el, hit) => {
     const all = Array.from(G(el, 'labels') || []);
     for (let e = hit; e; e = parentOf(e)) if (e === el || all.includes(e)) return true;
@@ -251,11 +315,13 @@ let helperJS = #"""
   };
   const stale = {error: 'stale'};
 
-  function prep(t, n, op, scroll) {
+  // under: the pointer has been sent to its place, and the press may follow only if it is on the element.
+  function prep(t, n, op, scroll, under) {
     const el = get(t, n);
     if (!el) return stale;
     const tag = G(el, 'tagName'), type = tag === 'INPUT' ? G(el, 'type') : '';
     masked(el);
+    if (op === 'upload') chooser = null;
     if (['click','type','upload','download'].includes(op) && tag === 'SELECT') return {error: 'select'};
     if (['click','type','download'].includes(op) && type === 'file') return {error: 'file'};
     const direct = op === 'type' && DIRECT.includes(type);
@@ -273,6 +339,16 @@ let helperJS = #"""
     if (w <= 0 || h <= 0) return {error: 'invisible'};
     out.x = l + w / 2; out.y = tp + h / 2;
     if (direct || ['press','select','scroll','over'].includes(op)) return out;
+    const over = pointer && pointer.path[0];
+    if (!(over && over !== window && over !== document && isFrame(over) && within(el, over))) {
+      // Moving on inside a child frame tells this document nothing, so only then does an older event count.
+      if (!under) pointer = null;
+      else {
+        if (!pointer || ![el, ...(G(el, 'labels') || [])].some(e => pointer.path.includes(e))) return {error: 'covered', by: tagName(over instanceof Element ? over : null)};
+        const hit = deepHit(pointer.x, pointer.y);
+        return hit && within(el, hit) ? {...out, x: pointer.x, y: pointer.y} : {error: 'covered', by: tagName(hit)};
+      }
+    }
     let blocker = null;
     for (const [fx, fy] of [[.5,.5],[.17,.17],[.5,.17],[.83,.17],[.17,.5],[.83,.5],[.17,.83],[.5,.83],[.83,.83]]) {
       const x = l + w * fx, y = tp + h * fy, hit = deepHit(x, y);
@@ -292,14 +368,14 @@ let helperJS = #"""
     const e = frames().find(f => f.contentWindow === window[k]);
     if (!e) return stale;
     if (scroll) e.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
-    const map = () => { const i = inset(e); return [i.r.x + (i.left + x) * i.kx, i.r.y + (i.top + y) * i.ky]; };
-    let [X, Y] = map();
+    const map = () => { const i = inset(e); return [i.r.x + (i.left + x) * i.kx, i.r.y + (i.top + y) * i.ky, Math.max(i.kx, i.ky)]; };
+    let [X, Y, k1] = map();
     if (scroll && (X < 0 || Y < 0 || X >= innerWidth || Y >= innerHeight)) {
       scrollBy({left: X - innerWidth / 2, top: Y - innerHeight / 2, behavior: 'instant'});
-      [X, Y] = map();
+      [X, Y, k1] = map();
     }
     const hit = deepHit(X, Y);
-    return hit === e ? {x: X, y: Y} : {error: 'covered', by: tagName(hit)};
+    return hit === e ? {x: X, y: Y, k: k1} : {error: 'covered', by: tagName(hit)};
   }
 
   // What a click at (x, y) would reach: a select, or a child frame and the point inside it.
@@ -324,27 +400,55 @@ let helperJS = #"""
   }
 
   window.__wisp = {
-    token,
+    token, listen,
     where: t => t === token ? where() : null,
     at,
-    outline: (t, doc) => t === token ? outline(doc) : stale,
+    title: () => String(G(document, 'title') ?? '').slice(0, 1200),
+    outline: (t, doc, room) => t === token ? outline(doc, room) : stale,
+    spill: t => { if (t === token) spill(); },
     prep, mapFrame,
-    focus: (t, n) => { const el = get(t, n); if (!el) return stale; M(el, 'focus'); return {}; },
-    focused: (t, n) => {
+    focus: (t, n) => {
       const el = get(t, n);
       if (!el) return stale;
-      for (let a = deepActive(); a; a = parentOf(a)) if (a === el) return {yes: true};
-      return {yes: false};
+      M(el, 'focus');
+      // An element that cannot take the focus leaves it in another frame.
+      if (!M(document, 'hasFocus') || inFrame()) window.focus();
+      return focus(el);
     },
-    caretEnd: (t, n) => {
+    focused: (t, n) => { const el = get(t, n); return el ? focus(el) : stale; },
+    // Stops keys here for a while, or with 0 lets them through. Says whether one was stopped since the last call.
+    mute: (t, ms) => {
+      if (t !== token) return false;
+      const was = stopped;
+      stopped = false;
+      muteUntil = ms && performance.now() + ms;
+      return was;
+    },
+    choose: (t, n, append) => {
       const el = get(t, n);
       if (!el) return stale;
-      if (G(el, 'isContentEditable')) {
+      if (!holds(el)) return focus(el);
+      if (!append) M(document, 'execCommand', 'selectAll');
+      else if (G(el, 'isContentEditable')) {
         const r = M(document, 'createRange'); r.selectNodeContents(el); r.collapse(false);
         const s = getSelection(); s.removeAllRanges(); s.addRange(r);
-        return {};
+      } else {
+        try { M(el, 'setSelectionRange', value(el).length, value(el).length); }
+        catch { getSelection().modify('move', 'forward', 'documentboundary'); }  // email and number fields
       }
-      try { M(el, 'setSelectionRange', value(el).length, value(el).length); return {}; } catch { return {pressEnd: true}; }
+      return focus(el);
+    },
+    // The check and the edit share one turn, and the edit works on this document's own selection.
+    insert: (t, n, text) => {
+      const el = get(t, n);
+      if (!el) return stale;
+      const f = focus(el);
+      if (f.yes && window.TextEvent) {  // WebKit's own first step for typed text; editors listen for it, and its default action inserts
+        const e = M(document, 'createEvent', 'TextEvent');
+        e.initTextEvent('textInput', true, true, window, text);
+        M(deepActive(), 'dispatchEvent', e);
+      } else if (f.yes) M(document, 'execCommand', 'insertText', false, text);
+      return f;
     },
     read: (t, n) => { const el = get(t, n); return el ? {masked: masked(el), value: cap(value(el), 200)} : stale; },
     setValue: (t, n, text) => {
@@ -368,6 +472,9 @@ let helperJS = #"""
     },
     checked: (t, n) => { const el = get(t, n); return el ? {on: G(el, 'tagName') === 'INPUT' ? el.checked : attr(el, 'aria-checked') === 'true'} : stale; },
     click: (t, n) => { const el = get(t, n); if (!el) return stale; M(el, 'click'); return {}; },
+    asked: t => !!(t === token && chooser && !chooser.e.defaultPrevented && isFile(chooser.el)),
+    // Asks again for a chooser that WebKit dropped, without a second click event. Any other input type would open a real menu.
+    reopen: t => { if (__wisp.asked(t)) M(chooser.el, 'showPicker'); },
     link: (t, n) => {
       const el = get(t, n);
       if (!el) return stale;
@@ -392,19 +499,29 @@ let helperJS = #"""
 })();
 """#
 
-/// Runs in the page's own world so it can wrap the page's console.
+/// Page world, every frame: lets a js call ask, in the same turn as it runs, whether this is the document it was meant for.
+/// The page cannot replace the function or change its answer, and knowing one document's token does not help another.
+let identityJS = #"""
+(() => {
+  if (window.__wispIs) return;
+  let mine;
+  addEventListener('wisp-token', e => { mine = e.key; e.preventDefault(); }, {once: true});
+  dispatchEvent(new Event('wisp-ask'));
+  Object.defineProperty(window, '__wispIs', {value: token => token === mine});
+})();
+"""#
+
+/// Runs in the page's own world so it can wrap the page's console. It only fires an event; helperJS does the rest.
 let consoleJS = #"""
 (() => {
-  const h = window.webkit && webkit.messageHandlers.wispConsole;
-  if (!h) return;
-  const post = h.postMessage.bind(h);
+  const fire = dispatchEvent.bind(window), Event = StorageEvent;
   const str = v => {
     try {
       if (v instanceof Error) return v.name + ': ' + v.message;
       return typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
     } catch { return '[unprintable]'; }
   };
-  const send = (level, text) => { try { post({level, text: text.slice(0, 1000)}); } catch {} };
+  const send = (level, text) => { try { fire(new Event('wisp-console', {key: level, newValue: text.slice(0, 1000)})); } catch {} };
   for (const level of ['debug','log','info','warn','error']) {
     const real = console[level];
     console[level] = function (...a) { send(level, a.map(str).join(' ')); return real.apply(this, a); };

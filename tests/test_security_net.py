@@ -11,7 +11,7 @@ from wisp import WispCase
 
 RSS_LIMIT_KB = 1_500_000
 FLOOD = """setTimeout(()=>{const s=' '.repeat(30e6);
-for(let i=0;i<3;i++)webkit.messageHandlers.wispConsole.postMessage({level:'log',text:s})},100); return 1"""
+console.log(s);for(let i=0;i<2;i++)dispatchEvent(new StorageEvent('wisp-console',{key:'log',newValue:s}))},100); return 1"""
 
 
 class SecurityNetTest(WispCase):

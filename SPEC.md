@@ -688,3 +688,34 @@ Skipped: configuration options and extra abstractions. The main risk to know is 
 4. **Download provenance.** For a `url` download, and a `ref` whose link is fetched directly, only the download that Wisp itself started may be saved. Downloads the page starts meanwhile are cancelled with the existing event `download blocked; use the download tool`, and never fail or replace the requested one. For a click download, accept only one started by the ref's own frame, or by a popup which that frame opened after the click. The success block gains a second line, `from: <final URL>`, after `file:`; credentials removed, cut at 500 characters.
 5. **js in a frame.** Immediately before evaluating in `frame: n`, confirm that the frame still holds the document that number was given to, using its token. If not, fail with the existing `no such frame n; call read for current frames` and run nothing. The main frame needs no check.
 6. **Paste variants.** The page-world `execCommand` returns false for every command whose lowercased name starts with `paste`. It uses only functions captured before page code runs, and a page that alters `String.prototype` or `Array.prototype` cannot get around it. Other commands still work.
+
+---
+
+# 10. Third round (overrides everything above where they differ)
+
+1. **Profiles survive quitting.** Once a tool call has returned, everything the page had stored in a `profile` by then (cookies, localStorage, IndexedDB) is on disk after Wisp quits, whether it quits because stdin closed or because of SIGTERM or SIGINT. Prefer telling WebKit to write its data over waiting. If only waiting works, wait no longer than measured to be needed, and only when a profile was used. Without a profile, quitting stays as fast as now. Wisp always exits within 3 seconds, even with a hung page, and holds the profile lock until the data is written. SIGKILL cannot be covered; README says so.
+2. **js in a frame.** The check and the run are tied together: the page-world code runs only if the document it lands in is the one that was checked. If a page can still defeat this, narrow it as far as WebKit allows and state exactly what remains in README. A page must not be able to use the mechanism to learn a secret that helps it later. The errors stay the same.
+3. **Click downloads belong to a document.** Permission to start the accepted download belongs to the ref's document, not only its frame. It ends when another document commits in that frame, unless the click's own navigation chain led there (interim "starting soon" pages keep working). A navigation already pending in that frame, started by someone else before the press, gives no permission.
+4. **Fail closed.** If WebKit does not say who began a navigation that turns into a download, the download is refused with the existing blocked event, unless Wisp can tie that response to a navigation a permitted starter began. README lists what stops working if the private fields are missing.
+
+---
+
+# 11. Fourth security round (overrides everything above where they differ)
+
+1. **Clicks land on the ref.** Before any press, the pointer is already at the point to be pressed. The press happens only if the last trusted pointer event in the ref's own document hit the ref's element, or something the existing hit-test rule accepts for it. Otherwise return the existing `covered` error and press nothing. This holds for click, type, upload and download, whatever transforms the page puts on its iframes. An element that really is under the pointer still works, including inside scaled, moved and scrolled frames, and when the pointer did not have to move. If a rotated or mirrored frame cannot be clicked correctly, refusing it is enough.
+2. **Text goes to the ref's document.** The check that the ref has focus and the insertion of the text happen in one turn, inside the ref's own document. If the document or element lost focus, fail with the existing focus error and insert nothing anywhere. Real sites must keep working: input and change handling in React-style fields, multi-line text, contenteditable editors, `append`, maxlength, and the masking of passwords. `press` with a ref gets the same guarantee as far as WebKit allows; README states what remains.
+3. **Console input is bounded.** No page-world code can reach a native message handler. Console text crosses into Wisp only as strings of at most 1000 characters and at a limited rate; what is dropped is counted and shown once in the console output. A page that floods the console, or tries to call the handler, does not slow the tools of other tabs noticeably.
+4. **Dialog answers belong to a document.** `dialog: accept` and `prompt_text` apply only to dialogs opened by the document the current step acts on: the ref's document, or the main document when the step has no ref. Every other dialog in that call is dismissed and reported as today. The permission ends when that document is replaced, except that a `beforeunload` dialog of the document itself still counts as its own.
+5. **`landing` is cleared.** When anyone else starts a navigation in a frame, that frame loses its `landing` entry as well as its `targets` entry.
+6. **A shown page cannot close.** After every wait inside closing a tab, check again whether the tab is shown. If it is, a page's own close is deferred as in section 10's code, and `tabs close` returns the existing shown error.
+7. **Page-sized work is capped.** `read` stops collecting once a total text cap is reached, across all frames, and prints the existing `(truncated: page too large)` line. Page-made exception text is cut before it is searched. A single huge text node must not cause a large message to Wisp.
+8. **No page-chosen name outside the block.** The save error does not contain the file name.
+9. **Clipboard in blank frames.** Test whether a page can take a working `navigator.clipboard` or `execCommand('paste')` from a fresh `about:blank`, `srcdoc` or `document.open()` frame. If so, close it. If it cannot be closed, README says exactly what remains and what still stops a read.
+
+For every item, a genuine use that works today must still work.
+
+Clarifications:
+- Item 3: a burst of at least 30 ordinary messages is shown in full.
+- Item 4: a step without a ref acts on the main document that is current when that step starts. A page that a step's own navigation brings in gets nothing during that step.
+- Item 7: a page with 150,000 characters of ordinary text is still read whole; a single text node of 20 million characters is truncated.
+- Item 9: this includes an iframe with `src` or `srcdoc` in the moment right after it is appended, before its page has loaded.

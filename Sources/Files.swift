@@ -62,7 +62,7 @@ func publish(_ temporary: URL, as name: String) throws -> URL {
   let base = ext.isEmpty ? name : (name as NSString).deletingPathExtension
   var candidate = name, n = 0
   while renamex_np(temporary.path, dir + "/" + candidate, UInt32(RENAME_EXCL)) != 0 {
-    guard errno == EEXIST else { throw WispError("download failed: cannot save \(name)") }
+    guard errno == EEXIST else { throw WispError("download failed: cannot save the file") }
     n += 1
     candidate = base + "-\(n)" + (ext.isEmpty ? "" : "." + ext)
   }

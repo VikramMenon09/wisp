@@ -37,22 +37,50 @@ extension Tab {
     win.makeFirstResponder(web)
     hover(windowPoint(at))
   }
-  private func tap(_ at: Point, double: Bool) {
+  /// Presses, then waits: WebKit holds the mouse-up back while the page is busy with the mouse-down.
+  private func tap(_ at: Point, double: Bool) async throws {
     let p = windowPoint(at)
     for n in 1...(double ? 2 : 1) {
       web.mouseDown(with: mouse(.leftMouseDown, p, n))
       web.mouseUp(with: mouse(.leftMouseUp, p, n))
     }
+    try await mouseHandled()
   }
-  /// Moves the pointer, lets the page react, then measures and hit-tests again before pressing.
+  /// Waits until the page has handled every mouse event sent so far.
+  private func mouseHandled() async throws {
+    let after = Selector(("_doAfterProcessingAllPendingMouseEvents:"))
+    guard web.responds(to: after) else { return try await pause(0.05) }
+    var handled = false
+    let done: @convention(block) () -> Void = { handled = true }
+    web.perform(after, with: unsafeBitCast(done, to: AnyObject.self))
+    let began = Date()
+    while !handled && !crashed && Date().timeIntervalSince(began) < 2 { try await pause(0.005) }
+  }
+  /// Moves the pointer, lets the page react, measures again and goes there. Presses only if the ref's own document then
+  /// says that the pointer is on the element, because the parents' geometry can be anything (rotated, mirrored).
   /// `ready` runs once that check has passed, immediately before the press.
   func click(_ r: Ref, _ op: String, _ at: Point, double: Bool = false, ready: () -> Void = {}) async throws {
-    move(at)
-    try await rendered()
-    let t = try await target(r, op, scroll: false)
-    guard t.info["x"] != nil else { throw failure("invisible", r, nil) }  // a file input that has just been hidden
+    var at = at
+    func measure(under: Bool) async throws -> (point: Point, scale: Double) {
+      let t = try await target(r, op, scroll: false, under: under)
+      guard t.info["x"] != nil else { throw failure("invisible", r, nil) }  // a file input that has just been hidden
+      return (t.point, t.info["scale"] as? Double ?? 1)
+    }
+    for attempt in 1...3 {
+      move(at)
+      try await rendered()
+      at = try await measure(under: false).point
+      move(at)
+      try await mouseHandled()
+      do {
+        let now = try await measure(under: true)
+        // The page reports whole pixels of its own, which a scaled frame enlarges.
+        guard abs(now.point.x - at.x) <= 1 + now.scale, abs(now.point.y - at.y) <= 1 + now.scale else { throw failure("covered", r, "iframe") }
+        break
+      } catch let e as WispError where attempt < 3 && e.message.contains(" is covered by ") { continue }  // it may just have moved
+    }
     ready()
-    tap(t.point, double: double)
+    try await tap(at, double: double)
   }
   /// What a click at this viewport point would reach, followed down through the frames.
   private func isSelect(at point: Point) async throws -> Bool {
@@ -108,8 +136,8 @@ extension Tab {
     var args = extra
     args["t"] = r.doc.token
     args["n"] = r.n
-    let call = "return __wisp.\(fn)(\((["t", "n"] + names.filter { $0 != "op" && $0 != "scroll" }).joined(separator: ",")))"
-    let body = fn == "prep" ? "return __wisp.prep(t,n,op,scroll)" : call
+    let call = "return __wisp.\(fn)(\((["t", "n"] + names.filter { !["op", "scroll", "under"].contains($0) }).joined(separator: ",")))"
+    let body = fn == "prep" ? "return __wisp.prep(t,n,op,scroll,under)" : call
     let value: Any
     do { value = try await eval(body, args, frame: r.doc.frame) } catch is EvalTimeout { try healthy(); throw stale(r.text) } catch { try healthy(); throw stale(r.text) }
     let out = value as? [String: Any] ?? [:]
@@ -137,7 +165,7 @@ extension Tab {
   }
 
   /// Checks the element, scrolls to it and maps its point up through every parent frame.
-  func target(_ r: Ref, _ op: String, scroll first: Bool = true) async throws -> (info: [String: Any], point: Point) {
+  func target(_ r: Ref, _ op: String, scroll first: Bool = true, under: Bool = false) async throws -> (info: [String: Any], point: Point) {
     // Frame indexes shift, so the chain is looked up afresh and confirmed afterwards.
     func path() async throws -> [Int] {
       await refreshDocs()
@@ -151,7 +179,8 @@ extension Tab {
     for scroll in first ? [true, false] : [false] {
       chain = try await path()
       if chain.contains(-1) { throw WispError("element \(r.text) is in a frame inside a shadow root; use js with frame=\(r.doc.id)") }
-      info = try await helper(r, "prep", ["op": op, "scroll": scroll])
+      info = try await helper(r, "prep", ["op": op, "scroll": scroll, "under": under])
+      var scale = 1.0
       guard let x = info["x"] as? Double, let y = info["y"] as? Double else { return (info, point) }
       point = Point(x: x, y: y)
       var rest = chain
@@ -168,7 +197,9 @@ extension Tab {
           break
         }
         point = Point(x: m["x"] as? Double ?? 0, y: m["y"] as? Double ?? 0)
+        scale *= m["k"] as? Double ?? 1
       }
+      info["scale"] = scale
     }
     if !chain.isEmpty, try await path() != chain { throw stale(r.text) }
     try notShown()
@@ -215,7 +246,7 @@ extension Tab {
       try await rendered()
       if try await isSelect(at: at) { throw WispError("x,y is on a select; use a select step with its ref") }
       try notShown()
-      tap(at, double: double)
+      try await tap(at, double: double)
 
     case "type":
       guard let refText, let text = s["text"] as? String else { throw WispError("type needs ref and text") }
@@ -229,20 +260,13 @@ extension Tab {
         try await pause(0.02)
         focused = try await helper(r, "focused")["yes"] as? Bool == true
       }
-      if !focused {
-        try await helper(r, "focus")
-        guard try await helper(r, "focused")["yes"] as? Bool == true else { throw WispError("element \(r.text) is not editable") }
-      }
-      try notShown()
-      if append {
-        if try await helper(r, "caretEnd")["pressEnd"] as? Bool == true { key("\u{F72B}", 119) }
-      } else {
-        web.selectAll(nil)
-      }
+      if !focused { try await helper(r, "focus") }
+      guard try await helper(r, "choose", ["append": append])["yes"] as? Bool == true else { throw failure("noteditable", r, nil) }
+      try await pause(0.02)  // editors follow the selection through an event of its own
       if !text.isEmpty {
-        (web as AnyObject as? NSTextInputClient)?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        guard try await helper(r, "insert", ["text": text])["yes"] as? Bool == true else { throw failure("noteditable", r, nil) }
       } else if !append {
-        key("\u{7f}", 51)
+        try await only(r) { key("\u{7f}", 51) }
       }
       try await pause(0.05)
       guard let v = try? await helper(r, "read") else { return nil }
@@ -287,6 +311,7 @@ extension Tab {
       let t = try await target(r, "upload")
       let ready = { self.pendingUpload = (urls, r.doc.token) }
       uploadOutcome = nil
+      uploadBlocked = false
       defer { pendingUpload = nil }
       if t.info["hiddenFile"] as? Bool == true {
         ready()
@@ -294,7 +319,15 @@ extension Tab {
       } else {
         try await click(r, "upload", t.point, ready: ready)
       }
-      for _ in 0..<100 where uploadOutcome == nil { try await pause(0.02) }
+      for _ in 0..<100 where uploadOutcome == nil {
+        try await pause(0.02)
+        guard uploadBlocked else { continue }
+        // A chooser that did open is reported before this answer, which clears uploadBlocked. Asking again would then lose its files.
+        let asked = try? await eval("return __wisp.asked(t)", ["t": r.doc.token], frame: r.doc.frame, deadline: 1) as? Bool
+        if asked == false || !uploadBlocked { continue }
+        uploadBlocked = false
+        if asked == true { _ = try? await eval("__wisp.reopen(t)", ["t": r.doc.token], frame: r.doc.frame, deadline: 1) }
+      }
       guard let outcome = uploadOutcome else { throw WispError("no file chooser opened") }
       if !outcome.isEmpty { throw WispError(outcome) }
       return "files " + names.map { "\"\(clean($0, 200))\"" }.joined(separator: ", ")
@@ -324,11 +357,12 @@ extension Tab {
     if mods.contains(.command) && ["c", "x", "v"].contains(rest.lowercased()) {
       throw WispError("clipboard keys are refused; the clipboard belongs to the user")
     }
-    var r: Ref?
+    var r: Ref?, need = "yes"
     if let refText {
       r = try ref(refText)
       _ = try await target(r!, "press")
-      try await helper(r!, "focus")
+      // What cannot take the focus, such as a plain clickable box, only needs its document to have it.
+      if try await helper(r!, "focus")["yes"] as? Bool != true { need = "here" }
     }
     if rest == "ArrowUp" || rest == "ArrowDown" {
       var onSelect = false
@@ -338,8 +372,37 @@ extension Tab {
       }
       if onSelect { throw WispError("arrow keys would open this select; use a select step") }
     }
+    let send = {
+      self.win.makeFirstResponder(self.web)
+      if mods.contains(.command) && rest.lowercased() == "a" { self.web.selectAll(nil) } else { self.key(chars, code, mods) }
+    }
+    if let r { return try await only(r, need, send) }
     try notShown()
-    win.makeFirstResponder(web)
-    if mods.contains(.command) && rest.lowercased() == "a" { web.selectAll(nil) } else { key(chars, code, mods) }
+    send()
+  }
+
+  /// Sends a key meant for the ref. WebKit gives it to whatever has the focus when it arrives, so every other document
+  /// is told to stop it meanwhile.
+  private func only(_ r: Ref, _ need: String = "yes", _ send: () -> Void) async throws {
+    _ = await mute(except: r.doc, 1000)
+    guard try await helper(r, "focused")[need] as? Bool == true else {
+      _ = await mute(except: r.doc, 0)
+      throw failure("noteditable", r, nil)
+    }
+    try notShown()
+    send()
+    guard docs.count > 1 else { return }
+    try await pause(0.05)
+    if await mute(except: r.doc, 0) { throw failure("noteditable", r, nil) }
+  }
+
+  /// Says whether any of those documents stopped a key since the last call.
+  private func mute(except own: Doc, _ ms: Int) async -> Bool {
+    let jobs = docs.filter { $0.id != own.id }.map { d in
+      Task { @MainActor in (try? await eval("return __wisp.mute(t,ms)", ["t": d.token, "ms": ms], frame: d.frame, deadline: 1)) as? Bool == true }
+    }
+    var any = false
+    for job in jobs where await job.value { any = true }
+    return any
   }
 }
